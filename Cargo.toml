@@ -1,0 +1,20 @@
+[package]
+name = "ntrip-caster"
+version = "0.1.0"
+edition = "2021"
+description = "Small NTRIP caster for company RTK base stations, with a status page"
+publish = false
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+sha2 = "0.10"
+base64 = "0.22"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

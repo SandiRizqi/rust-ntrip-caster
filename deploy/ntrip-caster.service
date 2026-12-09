@@ -1,0 +1,26 @@
+[Unit]
+Description=RTK NTRIP caster
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ntrip
+Group=ntrip
+EnvironmentFile=-/etc/ntrip-caster/env
+ExecStart=/usr/local/bin/ntrip-caster run --config /etc/ntrip-caster/config.toml
+Restart=always
+RestartSec=3
+KillSignal=SIGINT
+LimitNOFILE=65536
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/ntrip-caster
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

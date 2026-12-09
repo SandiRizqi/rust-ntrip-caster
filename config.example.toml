@@ -1,0 +1,43 @@
+# rust-ntrip-caster configuration.
+# Copy to /etc/ntrip-caster/config.toml and fill in.
+# Every password below is a hash made with:  ntrip-caster hash-password
+# (type the password, press Enter; paste the output here).
+
+[server]
+ntrip_listen = "0.0.0.0:2101"        # bases and Terestria connect here
+web_listen = "127.0.0.1:8080"         # status page; opened to the internet through Caddy (HTTPS)
+data_dir = "/var/lib/ntrip-caster"    # events.jsonl + users-cache.json
+caster_name = "Company RTK"
+stale_after_secs = 10                 # connected but silent this long -> "No data"
+idle_timeout_secs = 60                # silent this long -> base connection closed
+position_warn_m = 0.5                 # warn when a base reports a position this far from the one below
+
+[admin]                               # login for the status page
+username = "admin"
+password = "REPLACE_WITH_HASH"
+
+# Rover users come from Django (gis-backend). Remove this block to use only [[rover]] users.
+[django]
+sync_url = "https://YOUR-BACKEND/mobile/ntrip/caster-sync/"
+interval_secs = 60
+key_env = "NTRIP_DJANGO_KEY"          # the key itself lives in /etc/ntrip-caster/env, not here
+
+# One block per base. lat/lon in degrees, height = ellipsoidal height (m) of the
+# antenna reference point, the same values entered as the base position in Emlid.
+[[base]]
+mountpoint = "KBN01"
+name = "Kebun 01"
+lat = -0.500000
+lon = 117.100000
+height = 45.000
+password = "REPLACE_WITH_HASH"
+# username = "kbn01"                  # optional: required user name for NTRIP 2 bases
+
+# [[base]]
+# mountpoint = "KBN02"
+# ...
+
+# Optional local rover accounts (testing, or when Django is not used).
+# [[rover]]
+# username = "survey-test"
+# password = "REPLACE_WITH_HASH"

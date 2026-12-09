@@ -1,0 +1,6 @@
+/target
+*.pem
+*.key
+config.toml
+/data
+.env

@@ -1,0 +1,6 @@
+# Replace rtk.example.com with the (sub)domain pointing at this server.
+# Caddy obtains and renews the HTTPS certificate automatically (ports 80 + 443).
+rtk.example.com {
+	encode gzip
+	reverse_proxy 127.0.0.1:8080
+}
