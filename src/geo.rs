@@ -1,6 +1,8 @@
 //! WGS84 conversions for comparing the position a base reports with the
 //! position it was registered with.
 
+use url::Url;
+
 const A: f64 = 6_378_137.0;
 const F: f64 = 1.0 / 298.257_223_563;
 const E2: f64 = F * (2.0 - F);
@@ -51,6 +53,69 @@ pub fn distance_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * 6371.0 * a.sqrt().asin()
 }
 
+/// Validates a URL for SSRF protection.
+/// Returns Ok(()) if the URL is safe, Err with message otherwise.
+/// Blocks:
+/// - Non http/https schemes
+/// - Private IP addresses (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16)
+/// - Link-local addresses
+/// - IMDS endpoint (169.254.169.254)
+pub fn is_safe_url(url: &str) -> Result<(), String> {
+    let parsed = Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
+
+    // Only http and https allowed
+    match parsed.scheme() {
+        "http" | "https" => {}
+        s => return Err(format!("scheme '{s}' not allowed (only http/https)")),
+    }
+
+    // Check host for private IPs
+    if let Some(host) = parsed.host() {
+        match host {
+            url::Host::Domain(domain) => {
+                // Block localhost and known bad domains
+                if domain.to_lowercase() == "localhost" {
+                    return Err("localhost not allowed".to_string());
+                }
+                if domain.to_lowercase().ends_with(".local") {
+                    return Err("local domains not allowed".to_string());
+                }
+            }
+            url::Host::Ipv4(ip) => {
+                let bytes = ip.octets();
+                // 127.0.0.0/8 - loopback
+                if bytes[0] == 127 {
+                    return Err("loopback addresses not allowed".to_string());
+                }
+                // 10.0.0.0/8 - private
+                if bytes[0] == 10 {
+                    return Err("private IP 10.x.x.x not allowed".to_string());
+                }
+                // 172.16.0.0/12 - private
+                if bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31 {
+                    return Err("private IP 172.16-31.x.x not allowed".to_string());
+                }
+                // 192.168.0.0/16 - private
+                if bytes[0] == 192 && bytes[1] == 168 {
+                    return Err("private IP 192.168.x.x not allowed".to_string());
+                }
+                // 169.254.0.0/16 - link-local / IMDS
+                if bytes[0] == 169 && bytes[1] == 254 {
+                    return Err("link-local addresses not allowed".to_string());
+                }
+            }
+            url::Host::Ipv6(_) => {
+                // For IPv6, we'd need to check for localhost (::1), unique local (fc00::/7),
+                // and link-local (fe80::/10) addresses. For simplicity, block all IPv6
+                // unless explicitly configured.
+                return Err("IPv6 addresses not allowed".to_string());
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,5 +141,43 @@ mod tests {
     #[test]
     fn distance_one_degree_of_latitude() {
         assert!((distance_km(0.0, 115.0, 1.0, 115.0) - 111.19).abs() < 0.1);
+    }
+
+    #[test]
+    fn is_safe_url_rejects_loopback() {
+        assert!(is_safe_url("http://127.0.0.1:8080").is_err());
+    }
+
+    #[test]
+    fn is_safe_url_rejects_private_ips() {
+        assert!(is_safe_url("http://10.0.0.1:8080").is_err());
+        assert!(is_safe_url("http://172.16.0.1:8080").is_err());
+        assert!(is_safe_url("http://192.168.1.1:8080").is_err());
+    }
+
+    #[test]
+    fn is_safe_url_rejects_link_local() {
+        assert!(is_safe_url("http://169.254.169.254:8080").is_err());
+        assert!(is_safe_url("http://169.254.1.1:8080").is_err());
+    }
+
+    #[test]
+    fn is_safe_url_accepts_public_urls() {
+        assert!(is_safe_url("http://example.com:8080").is_ok());
+        assert!(is_safe_url("https://example.com:443").is_ok());
+        assert!(is_safe_url("http://1.2.3.4:8080").is_ok());
+    }
+
+    #[test]
+    fn is_safe_url_rejects_non_http_schemes() {
+        assert!(is_safe_url("ftp://example.com").is_err());
+        assert!(is_safe_url("file:///etc/passwd").is_err());
+        assert!(is_safe_url("http://example.com").is_ok());
+        assert!(is_safe_url("https://example.com").is_ok());
+    }
+
+    #[test]
+    fn is_safe_url_rejects_localhost_domain() {
+        assert!(is_safe_url("http://localhost:8080").is_err());
     }
 }

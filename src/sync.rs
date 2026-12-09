@@ -6,6 +6,7 @@
 //! working while Django is down.
 
 use crate::config::{self, Django};
+use crate::geo;
 use crate::state::{unix_now, Hub};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -53,6 +54,10 @@ pub fn load_cache(hub: &Hub) {
 }
 
 fn fetch(django: &Django, key: &str) -> Result<String, String> {
+    // Validate URL for SSRF protection
+    crate::geo::is_safe_url(&django.sync_url)
+        .map_err(|e| format!("invalid sync_url: {e}"))?;
+
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
@@ -157,5 +162,19 @@ mod tests {
         // Last one wins with HashMap
         assert_eq!(users.len(), 1);
         assert_eq!(users["u1"], config::sha256(b"pw2"));
+    }
+
+    #[test]
+    fn is_safe_url_works() {
+        // Should reject private IPs
+        assert!(geo::is_safe_url("http://127.0.0.1:8080").is_err());
+        assert!(geo::is_safe_url("http://10.0.0.1:8080").is_err());
+        assert!(geo::is_safe_url("http://172.16.0.1:8080").is_err());
+        assert!(geo::is_safe_url("http://192.168.1.1:8080").is_err());
+        assert!(geo::is_safe_url("http://169.254.169.254:8080").is_err());
+
+        // Should accept public URLs
+        assert!(geo::is_safe_url("http://example.com:8080").is_ok());
+        assert!(geo::is_safe_url("https://example.com:443").is_ok());
     }
 }

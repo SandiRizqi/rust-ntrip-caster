@@ -14,6 +14,7 @@ sha2 = "0.10"
 base64 = "0.22"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+url = "2"
 
 [profile.release]
 lto = true

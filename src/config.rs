@@ -1,5 +1,6 @@
 //! Configuration file and password hashing.
 
+use crate::geo;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -226,6 +227,15 @@ impl Config {
                 return Err("[s3] needs storage.record_raw = true".into());
             }
         }
+        // Validate URLs for SSRF protection
+        if let Some(django) = &self.django {
+            geo::is_safe_url(&django.sync_url).map_err(|e| format!("[django.sync_url] {e}"))?;
+        }
+        if let Some(s3) = &self.s3 {
+            if let Some(endpoint) = &s3.endpoint {
+                geo::is_safe_url(endpoint).map_err(|e| format!("[s3.endpoint] {e}"))?;
+            }
+        }
         for r in &self.rovers {
             check_hash(&format!("rover {} password", r.username), &r.password)?;
         }
@@ -352,6 +362,21 @@ record_raw = false
 [s3]
 bucket = \"b\"
 ")).is_err());
+        // SSRF protection: block private IPs
+        let h = hash_password("b");
+        assert!(Config::parse(&sample(&format!("[s3]
+bucket = \"b\"
+endpoint = \"http://127.0.0.1:9000\"
+[[base]]\nmountpoint = \"K\"\nlat = 0\nlon = 0\npassword = \"{h}\"\n"
+        ))).is_err());
+        assert!(Config::parse(&sample(&format!("[s3]
+bucket = \"b\"
+endpoint = \"http://169.254.169.254:8080\"
+[[base]]\nmountpoint = \"K\"\nlat = 0\nlon = 0\npassword = \"{h}\"\n"
+        ))).is_err());
+        // SSRF protection: block private Django URLs
+        assert!(Config::parse(&sample(&format!("[[base]]\nmountpoint = \"K\"\nlat = 0\nlon = 0\npassword = \"{h}\"\n[django]\nsync_url = \"http://127.0.0.1:8000/sync\"\n"
+        ))).is_err());
     }
 
     #[test]
