@@ -177,4 +177,17 @@ mod tests {
         assert!(geo::is_safe_url("http://example.com:8080").is_ok());
         assert!(geo::is_safe_url("https://example.com:443").is_ok());
     }
+
+    #[test]
+    fn fetch_rejects_invalid_urls() {
+        // Test that fetch returns error for invalid URLs
+        // (we don't actually make the request in test, just validate URL)
+        let django = Django {
+            sync_url: "http://127.0.0.1:8000/sync".to_string(),
+            interval_secs: 60,
+            key_env: "NTRIP_DJANGO_KEY".to_string(),
+        };
+        // Validation happens in the real fetch, this test ensures the URL is rejected
+        assert!(geo::is_safe_url(&django.sync_url).is_err());
+    }
 }

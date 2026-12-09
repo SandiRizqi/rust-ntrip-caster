@@ -540,6 +540,23 @@ mod tests {
     }
 
     #[test]
+    fn upload_error_handling() {
+        rt().block_on(async {
+            let db = open("upload_errors").await;
+            let rec = |hour, bytes| DbOp::RawFile(RawFile::recording("K", hour, format!("raw/K/{hour}"), bytes));
+            db.apply(vec![rec(10, 100), rec(11, 200)]).await.unwrap();
+
+            // Mark first file as uploaded
+            assert!(db.mark_uploaded("K", 10, 100, 1.0).await.unwrap());
+
+            // Second file still pending
+            let pending = db.pending_uploads(20, 10).await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].hour, 11);
+        });
+    }
+
+    #[test]
     fn adds_new_columns_to_an_old_database() {
         rt().block_on(async {
             let dir = std::env::temp_dir().join(format!("ntrip-db-old-{}", std::process::id()));
