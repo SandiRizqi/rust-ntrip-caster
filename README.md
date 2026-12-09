@@ -119,6 +119,36 @@ Untuk arsip lebih lama, salin folder `raw/` ke S3 (mis. `aws s3 sync` harian den
 **Backup riwayat:** `sqlite3 /var/lib/ntrip-caster/caster.db ".backup /tmp/caster-backup.db"`,
 atau snapshot EBS terjadwal.
 
+## Archive raw data ke S3 (opsional)
+
+Caster bisa mengupload file RTCM mentah ke Amazon S3 atau kompatibel (MinIO, etc):
+
+```toml
+[s3]
+bucket = "rtk-raw"
+region = "ap-southeast-3"
+prefix = "raw/"         # optional, prefix for object keys
+local_retention_days = 7   # hapus local copy setelah ini (hanya setelah upload sukses)
+retention_days = 1825   # berapa lama di S3 (sesuai bucket lifecycle)
+```
+
+**Credentials:** from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`
+env vars, atau EC2 instance role (IMDSv2). **Jangan** simpan keys di config.
+
+**Upload behavior:**
+- File per jam di-upload setelah jam selesai + 2 menit (`CLOSE_MARGIN_S`)
+- Local copy dihapus hanya setelah upload sukses
+- File yang belum upload tetap ada di local disk
+
+**Monitoring:** status upload tampil di halaman status:
+- `last_ok`: waktu upload sukses terakhir
+- `last_error`: error terakhir jika ada
+- `pending`: jumlah file menunggu upload
+- `uploaded_files`: total file terupload sejak start
+
+**Retensi:** `storage.raw_retention_days` (default 30) untuk file yang belum upload,
+`s3.retention_days` (default 1825) untuk file yang sudah upload ke S3.
+
 ## Setelan Emlid sebagai base
 
 Di Emlid Flow, buka **Base mode**:
@@ -163,6 +193,29 @@ Caster tidak menyimpan password LDAP. Kontrak yang harus disediakan gis-backend:
 - Status sinkron (jumlah user, terakhir sukses, error) tampil di bagian atas halaman status.
 
 Untuk uji tanpa Django, hapus blok `[django]` dan pakai `[[rover]]` di config.
+
+## Troubleshooting
+
+### S3 upload tidak berjalan
+- Pastikan `s3.bucket`, `s3.region` di config benar
+- Pastikan credentials AWS tersedia via env vars atau EC2 instance role
+- Cek log dengan `journalctl -u ntrip-caster -f`, cari prefix `[s3]`
+- Upload baru jalan setelah jam selesai + 2 menit
+
+### Django sync tidak berhasil
+- Pastikan `django.sync_url` bisa diakses dari server
+- Pastikan `NTRIP_DJANGO_KEY` env variable diisi dengan benar
+- Cek log untuk error: `journalctl -u ntrip-caster -f`
+- File `/var/lib/ntrip-caster/users-cache.json` berisi cache user terakhir (rover tetap bisa connect saat Django down)
+
+### Base terus disconnect
+- Cek `idle_timeout_secs` (default 60s) - base harus kirim data minimal setiap ini
+- Cek `stale_after_secs` (default 10s) - base dianggap stalled jika tidak kirim data
+
+### Raw file tidak direkam
+- Pastikan `storage.record_raw = true`
+- Cek permission folder `/var/lib/ntrip-caster/raw/`
+- Cek log untuk error: `journalctl -u ntrip-caster -f`, cari prefix `[raw]`
 
 ## Arti status base
 
