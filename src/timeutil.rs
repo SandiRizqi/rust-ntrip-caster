@@ -48,6 +48,28 @@ pub fn parse_day(s: &str) -> Option<i64> {
     (civil_from_days(days) == (y, m, d)).then_some(days * 86_400)
 }
 
+/// `YYYYMMDDTHHMMSSZ` (AWS request time).
+pub fn amz_timestamp(unix: i64) -> String {
+    let (y, m, d) = civil_from_days(unix.div_euclid(86_400));
+    let t = unix.rem_euclid(86_400);
+    format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z", t / 3600, t % 3600 / 60, t % 60)
+}
+
+/// Parses `YYYY-MM-DDTHH:MM:SS` followed by `Z` (fractions ignored) → unix time.
+pub fn parse_iso_utc(s: &str) -> Option<i64> {
+    let day = parse_day(s.get(..10)?)?;
+    if s.as_bytes().get(10) != Some(&b'T') {
+        return None;
+    }
+    let h: i64 = s.get(11..13)?.parse().ok()?;
+    let mi: i64 = s.get(14..16)?.parse().ok()?;
+    let se: i64 = s.get(17..19)?.parse().ok()?;
+    if !s.ends_with('Z') || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    Some(day + h * 3600 + mi * 60 + se)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,6 +81,14 @@ mod tests {
         assert_eq!(day_string(951_782_400), "2000-02-29");
         assert_eq!(parse_day("2026-12-09"), Some(1_796_774_400));
         assert_eq!(parse_day("2000-02-29"), Some(951_782_400));
+    }
+
+    #[test]
+    fn aws_times() {
+        assert_eq!(amz_timestamp(1_369_353_600), "20130524T000000Z");
+        assert_eq!(parse_iso_utc("2026-12-09T13:05:07Z"), Some(1_796_774_400 + 13 * 3600 + 5 * 60 + 7));
+        assert_eq!(parse_iso_utc("2026-12-09T13:05:07.123Z"), Some(1_796_774_400 + 13 * 3600 + 5 * 60 + 7));
+        assert_eq!(parse_iso_utc("2026-12-09 13:05:07"), None);
     }
 
     #[test]

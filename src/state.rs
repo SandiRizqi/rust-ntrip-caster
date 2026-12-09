@@ -116,8 +116,10 @@ pub struct Hub {
     last_minute: Mutex<i64>,
     /// Uptime % over 7 and 30 days per base, refreshed every minute from the database.
     uptime_stats: Mutex<UptimeStats>,
-    /// Size of all recorded raw files, refreshed every minute.
-    pub raw_bytes: Mutex<Option<i64>>,
+    /// Size of recorded raw files on this server / in S3, refreshed every minute.
+    pub raw_bytes: Mutex<Option<(i64, i64)>>,
+    pub s3: Option<Arc<crate::s3::S3Client>>,
+    pub upload: Mutex<crate::s3::UploadStatus>,
 }
 
 impl Hub {
@@ -155,7 +157,11 @@ impl Hub {
             last_minute: Mutex::new(now_minute),
             uptime_stats: Mutex::new(HashMap::new()),
             raw_bytes: Mutex::new(None),
+            s3: None,
+            upload: Mutex::new(Default::default()),
         };
+        let mut hub = hub;
+        hub.s3 = hub.config.s3.clone().map(|c| Arc::new(crate::s3::S3Client::new(c)));
         hub.event("", "caster_started", "");
         Arc::new(hub)
     }
@@ -679,7 +685,19 @@ impl Hub {
                 "record_raw": self.config.storage.record_raw,
                 "raw_retention_days": self.config.storage.raw_retention_days,
                 "history_retention_days": self.config.storage.history_retention_days,
-                "raw_bytes": *self.raw_bytes.lock().unwrap(),
+                "raw_bytes": self.raw_bytes.lock().unwrap().map(|b| b.0),
+                "s3": self.config.s3.as_ref().map(|s| {
+                    let u = self.upload.lock().unwrap().clone();
+                    json!({
+                        "bucket": s.bucket,
+                        "local_retention_days": s.local_retention_days,
+                        "retention_days": s.retention_days,
+                        "bytes": self.raw_bytes.lock().unwrap().map(|b| b.1),
+                        "pending": u.pending,
+                        "last_ok": u.last_ok,
+                        "last_error": u.last_error.map(|(t, e)| json!({"ts": t, "error": e})),
+                    })
+                }),
             },
         })
     }

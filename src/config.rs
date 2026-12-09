@@ -13,6 +13,8 @@ pub struct Config {
     pub django: Option<Django>,
     #[serde(default)]
     pub storage: Storage,
+    /// Archive raw files in S3 (optional).
+    pub s3: Option<S3>,
     #[serde(default, rename = "base")]
     pub bases: Vec<Base>,
     #[serde(default, rename = "rover")]
@@ -80,6 +82,41 @@ impl Default for Storage {
     fn default() -> Self {
         Storage { record_raw: true, raw_retention_days: default_raw_days(), history_retention_days: default_history_days() }
     }
+}
+
+/// Raw files are uploaded to S3 once their hour is over; the copy on this
+/// server is removed after `local_retention_days` (only if uploaded).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3 {
+    pub bucket: String,
+    #[serde(default = "default_region")]
+    pub region: String,
+    /// Key prefix, e.g. `raw/` → `raw/KBN01/2026-12-09/KBN01_20261209_1300.rtcm3`.
+    #[serde(default = "default_prefix")]
+    pub prefix: String,
+    /// Only for S3-compatible servers / tests (path-style URLs).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default = "default_local_days")]
+    pub local_retention_days: u64,
+    /// How long files stay listed and downloadable; match the bucket's
+    /// lifecycle expiration (0 = forever).
+    #[serde(default = "default_s3_days")]
+    pub retention_days: u64,
+}
+
+fn default_region() -> String {
+    "ap-southeast-3".into()
+}
+fn default_prefix() -> String {
+    "raw/".into()
+}
+fn default_local_days() -> u64 {
+    7
+}
+fn default_s3_days() -> u64 {
+    1825
 }
 
 fn default_true() -> bool {
@@ -177,6 +214,17 @@ impl Config {
                 return Err(format!("base {}: lat/lon out of range", b.mountpoint));
             }
             check_hash(&format!("base {} password", b.mountpoint), &b.password)?;
+        }
+        if let Some(s3) = &self.s3 {
+            if s3.bucket.trim().is_empty() || s3.bucket.contains('/') {
+                return Err("s3.bucket must be a bucket name".into());
+            }
+            if !(s3.prefix.is_empty() || s3.prefix.ends_with('/')) || s3.prefix.starts_with('/') {
+                return Err("s3.prefix must be empty or end with '/' (and not start with '/')".into());
+            }
+            if !self.storage.record_raw {
+                return Err("[s3] needs storage.record_raw = true".into());
+            }
         }
         for r in &self.rovers {
             check_hash(&format!("rover {} password", r.username), &r.password)?;
@@ -280,8 +328,30 @@ mod tests {
         assert_eq!(c.bases[0].country, "IDN");
         assert!(c.base("KBN01").is_some());
         assert!(c.django.is_none());
+        assert!(c.s3.is_none());
         assert!(c.storage.record_raw);
         assert_eq!((c.storage.raw_retention_days, c.storage.history_retention_days), (30, 365));
+    }
+
+    #[test]
+    fn s3_defaults_and_checks() {
+        let c = Config::parse(&sample("[s3]
+bucket = \"rtk-raw\"
+")).unwrap();
+        let s3 = c.s3.unwrap();
+        assert_eq!((s3.region.as_str(), s3.prefix.as_str(), s3.local_retention_days, s3.retention_days), ("ap-southeast-3", "raw/", 7, 1825));
+        assert!(Config::parse(&sample("[s3]
+bucket = \"\"
+")).is_err());
+        assert!(Config::parse(&sample("[s3]
+bucket = \"b\"
+prefix = \"raw\"
+")).is_err());
+        assert!(Config::parse(&sample("[storage]
+record_raw = false
+[s3]
+bucket = \"b\"
+")).is_err());
     }
 
     #[test]

@@ -31,11 +31,20 @@ const SCHEMA: &[&str] = &[
         ip TEXT NOT NULL, start_ts REAL NOT NULL, end_ts REAL NOT NULL,
         bytes INTEGER NOT NULL, distance_km REAL)",
     "CREATE INDEX IF NOT EXISTS rover_sessions_start ON rover_sessions(start_ts)",
-    // hour = unix time / 3600; path relative to data_dir
+    // hour = unix time / 3600; path relative to data_dir.
+    // uploaded_at: when the closed file was copied to S3; local_deleted: the
+    // copy on this server was removed (only after upload).
     "CREATE TABLE IF NOT EXISTS raw_files (
         mountpoint TEXT NOT NULL, hour INTEGER NOT NULL, path TEXT NOT NULL,
-        bytes INTEGER NOT NULL, PRIMARY KEY (mountpoint, hour)) WITHOUT ROWID",
+        bytes INTEGER NOT NULL, uploaded_at REAL, local_deleted INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (mountpoint, hour)) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS raw_files_hour ON raw_files(hour)",
+];
+
+/// Columns added after the first release: (table, column, definition).
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("raw_files", "uploaded_at", "REAL"),
+    ("raw_files", "local_deleted", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +82,17 @@ pub struct RawFile {
     pub hour: i64,
     pub path: String,
     pub bytes: u64,
+    /// Read-only here: set by [Db::mark_uploaded].
+    pub uploaded_at: Option<f64>,
+    /// Whether the file is still on this server.
+    pub local: bool,
+}
+
+impl RawFile {
+    /// A file the recorder is writing (not uploaded, on disk).
+    pub fn recording(mountpoint: &str, hour: i64, path: String, bytes: u64) -> RawFile {
+        RawFile { mountpoint: mountpoint.into(), hour, path, bytes, uploaded_at: None, local: true }
+    }
 }
 
 #[derive(Debug)]
@@ -100,6 +120,12 @@ impl Db {
         let pool = SqlitePoolOptions::new().max_connections(4).connect_with(opts).await?;
         for stmt in SCHEMA {
             sqlx::query(stmt).execute(&pool).await?;
+        }
+        for (table, column, def) in ADDED_COLUMNS {
+            let cols = sqlx::query(&format!("PRAGMA table_info({table})")).fetch_all(&pool).await?;
+            if !cols.iter().any(|r| r.get::<String, _>(1) == *column) {
+                sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {column} {def}")).execute(&pool).await?;
+            }
         }
         Ok(Db { pool })
     }
@@ -169,7 +195,16 @@ impl Db {
                     .await?;
                 }
                 DbOp::RawFile(f) => {
-                    sqlx::query("INSERT OR REPLACE INTO raw_files (mountpoint, hour, path, bytes) VALUES (?, ?, ?, ?)")
+                    // A file that changes after upload (should not happen: hours are
+                    // closed before upload) must be uploaded again.
+                    sqlx::query(
+                        "INSERT INTO raw_files (mountpoint, hour, path, bytes) VALUES (?, ?, ?, ?)
+                         ON CONFLICT(mountpoint, hour) DO UPDATE SET
+                           path = excluded.path,
+                           uploaded_at = CASE WHEN excluded.bytes = bytes THEN uploaded_at ELSE NULL END,
+                           local_deleted = 0,
+                           bytes = excluded.bytes",
+                    )
                         .bind(f.mountpoint)
                         .bind(f.hour)
                         .bind(f.path)
@@ -279,23 +314,73 @@ impl Db {
             Some(d) => (d / 3600, d / 3600 + 24),
             None => (i64::MIN, i64::MAX),
         };
-        let rows = sqlx::query(
-            "SELECT mountpoint, hour, path, bytes FROM raw_files WHERE mountpoint = ? AND hour >= ? AND hour < ? ORDER BY hour DESC",
-        )
+        let rows = sqlx::query(&format!(
+            "SELECT {RAW_COLUMNS} FROM raw_files WHERE mountpoint = ? AND hour >= ? AND hour < ? ORDER BY hour DESC"
+        ))
         .bind(mountpoint)
         .bind(from)
         .bind(to)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| RawFile { mountpoint: r.get(0), hour: r.get(1), path: r.get(2), bytes: r.get::<i64, _>(3) as u64 })
-            .collect())
+        Ok(rows.iter().map(raw_row).collect())
     }
 
-    pub async fn raw_total_bytes(&self) -> Result<i64, sqlx::Error> {
-        let r = sqlx::query("SELECT COALESCE(SUM(bytes), 0) FROM raw_files").fetch_one(&self.pool).await?;
+    /// Closed files (hour < `before_hour`) not yet in S3, oldest first.
+    pub async fn pending_uploads(&self, before_hour: i64, limit: i64) -> Result<Vec<RawFile>, sqlx::Error> {
+        let rows = sqlx::query(&format!(
+            "SELECT {RAW_COLUMNS} FROM raw_files WHERE uploaded_at IS NULL AND local_deleted = 0 AND hour < ? ORDER BY hour LIMIT ?"
+        ))
+        .bind(before_hour)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(raw_row).collect())
+    }
+
+    pub async fn pending_upload_count(&self) -> Result<i64, sqlx::Error> {
+        let r = sqlx::query("SELECT COUNT(*) FROM raw_files WHERE uploaded_at IS NULL AND local_deleted = 0")
+            .fetch_one(&self.pool)
+            .await?;
         Ok(r.get(0))
+    }
+
+    /// Records a successful upload of exactly `bytes` bytes. Returns false when
+    /// the file changed meanwhile (it stays pending).
+    pub async fn mark_uploaded(&self, mountpoint: &str, hour: i64, bytes: u64, at: f64) -> Result<bool, sqlx::Error> {
+        let r = sqlx::query("UPDATE raw_files SET uploaded_at = ?, bytes = ? WHERE mountpoint = ? AND hour = ? AND bytes <= ?")
+            .bind(at)
+            .bind(bytes as i64)
+            .bind(mountpoint)
+            .bind(hour)
+            .bind(bytes as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// Uploaded files still on this server with hour < `before_hour`; marks
+    /// them as deleted locally and returns their paths.
+    pub async fn take_local_deletable(&self, before_hour: i64) -> Result<Vec<String>, sqlx::Error> {
+        let rows = sqlx::query("SELECT path FROM raw_files WHERE uploaded_at IS NOT NULL AND local_deleted = 0 AND hour < ?")
+            .bind(before_hour)
+            .fetch_all(&self.pool)
+            .await?;
+        sqlx::query("UPDATE raw_files SET local_deleted = 1 WHERE uploaded_at IS NOT NULL AND local_deleted = 0 AND hour < ?")
+            .bind(before_hour)
+            .execute(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
+
+    /// (bytes on this server, bytes in S3).
+    pub async fn raw_total_bytes(&self) -> Result<(i64, i64), sqlx::Error> {
+        let r = sqlx::query(
+            "SELECT COALESCE(SUM(CASE WHEN local_deleted = 0 THEN bytes END), 0),
+                    COALESCE(SUM(CASE WHEN uploaded_at IS NOT NULL THEN bytes END), 0) FROM raw_files",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((r.get(0), r.get(1)))
     }
 
     /// Deletes rows older than the cut-offs; returns raw file paths to delete.
@@ -312,6 +397,19 @@ impl Db {
             sqlx::query("DELETE FROM rover_sessions WHERE end_ts < ?").bind(t).execute(&self.pool).await?;
         }
         Ok(paths)
+    }
+}
+
+const RAW_COLUMNS: &str = "mountpoint, hour, path, bytes, uploaded_at, local_deleted";
+
+fn raw_row(r: &sqlx::sqlite::SqliteRow) -> RawFile {
+    RawFile {
+        mountpoint: r.get(0),
+        hour: r.get(1),
+        path: r.get(2),
+        bytes: r.get::<i64, _>(3) as u64,
+        uploaded_at: r.get(4),
+        local: r.get::<i64, _>(5) == 0,
     }
 }
 
@@ -343,9 +441,9 @@ mod tests {
                 DbOp::BaseState(BaseState { mountpoint: "KBN01".into(), last_seen: Some(5.0), position: Some(([1.0, 2.0, 3.0], 4.0)) }),
                 DbOp::BaseState(BaseState { mountpoint: "KBN01".into(), last_seen: Some(9.0), position: None }),
                 DbOp::RoverSession(RoverSessionRow { username: "andi".into(), mountpoint: "KBN01".into(), ip: "1.2.3.4".into(), start_ts: 1.0, end_ts: 2.0, bytes: 7, distance_km: Some(3.5) }),
-                DbOp::RawFile(RawFile { mountpoint: "KBN01".into(), hour: 500_000, path: "raw/a".into(), bytes: 10 }),
-                DbOp::RawFile(RawFile { mountpoint: "KBN01".into(), hour: 500_000, path: "raw/a".into(), bytes: 25 }),
-                DbOp::RawFile(RawFile { mountpoint: "KBN01".into(), hour: 500_030, path: "raw/b".into(), bytes: 5 }),
+                DbOp::RawFile(RawFile::recording("KBN01", 500_000, "raw/a".into(), 10)),
+                DbOp::RawFile(RawFile::recording("KBN01", 500_000, "raw/a".into(), 25)),
+                DbOp::RawFile(RawFile::recording("KBN01", 500_030, "raw/b".into(), 5)),
             ])
             .await
             .unwrap();
@@ -362,7 +460,7 @@ mod tests {
             assert_eq!(files.iter().map(|f| (f.hour, f.bytes)).collect::<Vec<_>>(), [(500_030, 5), (500_000, 25)]);
             let day = db.raw_files("KBN01", Some(500_000 * 3600)).await.unwrap();
             assert_eq!(day.len(), 1, "500030 is the next day");
-            assert_eq!(db.raw_total_bytes().await.unwrap(), 30);
+            assert_eq!(db.raw_total_bytes().await.unwrap(), (30, 0));
 
             let paths = db.prune(Some(500_010), Some(15.0)).await.unwrap();
             assert_eq!(paths, ["raw/a"]);
@@ -372,6 +470,62 @@ mod tests {
             assert!(db.recent_rover_sessions(5).await.unwrap().is_empty());
             db.prune(None, Some(1002.0 * 60.0)).await.unwrap();
             assert_eq!(db.minutes_since(0).await.unwrap()["KBN01"], vec![(1002, 2), (1003, 0)]);
+        });
+    }
+
+    #[test]
+    fn upload_bookkeeping() {
+        rt().block_on(async {
+            let db = open("upload").await;
+            let rec = |hour, bytes| DbOp::RawFile(RawFile::recording("K", hour, format!("raw/K/{hour}"), bytes));
+            db.apply(vec![rec(10, 100), rec(11, 200), rec(12, 300)]).await.unwrap();
+
+            // Only closed hours (< 12) are pending, oldest first.
+            let p = db.pending_uploads(12, 10).await.unwrap();
+            assert_eq!(p.iter().map(|f| f.hour).collect::<Vec<_>>(), [10, 11]);
+            assert!(db.mark_uploaded("K", 10, 100, 1.0).await.unwrap());
+            assert_eq!(db.pending_upload_count().await.unwrap(), 2);
+            assert_eq!(db.raw_total_bytes().await.unwrap(), (600, 100));
+
+            // A file that grew after being read stays pending.
+            db.apply(vec![rec(11, 250)]).await.unwrap();
+            assert!(!db.mark_uploaded("K", 11, 200, 2.0).await.unwrap());
+            assert!(db.mark_uploaded("K", 11, 250, 2.0).await.unwrap());
+            // Re-recording an uploaded hour with new data clears the upload.
+            db.apply(vec![rec(11, 260)]).await.unwrap();
+            assert_eq!(db.pending_uploads(12, 10).await.unwrap()[0].hour, 11);
+            db.apply(vec![rec(11, 260)]).await.unwrap();
+            assert!(db.mark_uploaded("K", 11, 260, 3.0).await.unwrap());
+
+            // Only uploaded files are deleted locally, and only once.
+            assert_eq!(db.take_local_deletable(13).await.unwrap(), ["raw/K/10", "raw/K/11"]);
+            assert!(db.take_local_deletable(13).await.unwrap().is_empty());
+            let files = db.raw_files("K", None).await.unwrap();
+            assert_eq!(files.iter().map(|f| (f.hour, f.local, f.uploaded_at.is_some())).collect::<Vec<_>>(),
+                [(12, true, false), (11, false, true), (10, false, true)]);
+            assert_eq!(db.raw_total_bytes().await.unwrap(), (300, 360));
+            assert!(db.pending_uploads(13, 10).await.unwrap().iter().all(|f| f.hour == 12), "deleted files are not re-uploaded");
+        });
+    }
+
+    #[test]
+    fn adds_new_columns_to_an_old_database() {
+        rt().block_on(async {
+            let dir = std::env::temp_dir().join(format!("ntrip-db-old-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("caster.db");
+            {
+                let opts = SqliteConnectOptions::from_str("sqlite://").unwrap().filename(&path).create_if_missing(true);
+                let pool = SqlitePoolOptions::new().connect_with(opts).await.unwrap();
+                sqlx::query("CREATE TABLE raw_files (mountpoint TEXT NOT NULL, hour INTEGER NOT NULL, path TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (mountpoint, hour)) WITHOUT ROWID")
+                    .execute(&pool).await.unwrap();
+                sqlx::query("INSERT INTO raw_files VALUES ('K', 1, 'raw/x', 5)").execute(&pool).await.unwrap();
+                pool.close().await;
+            }
+            let db = Db::open(&path).await.unwrap();
+            let f = &db.raw_files("K", None).await.unwrap()[0];
+            assert_eq!((f.bytes, f.local, f.uploaded_at), (5, true, None));
         });
     }
 

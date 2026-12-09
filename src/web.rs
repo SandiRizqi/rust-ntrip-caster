@@ -281,7 +281,7 @@ mod tests {
     #[test]
     fn listing_groups_by_day() {
         let day = parse_day("2026-12-09").unwrap() / 3600;
-        let f = |hour: i64, bytes: u64| RawFile { mountpoint: "K".into(), hour, path: String::new(), bytes };
+        let f = |hour: i64, bytes: u64| RawFile::recording("K", hour, String::new(), bytes);
         let v = raw_listing(&[f(day + 25, 5), f(day + 3, 10), f(day + 1, 20)]);
         assert_eq!(v["days"][0]["day"], "2026-12-10");
         assert_eq!(v["days"][1]["day"], "2026-12-09");

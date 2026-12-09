@@ -7,6 +7,7 @@ pub mod geo;
 pub mod ntrip;
 pub mod recorder;
 pub mod rtcm;
+pub mod s3;
 pub mod state;
 pub mod sync;
 pub mod timeutil;
@@ -60,8 +61,8 @@ async fn refresh_stats(hub: &state::Hub, db: &db::Db) {
         );
     }
     hub.set_uptime_stats(stats);
-    if let Ok(n) = db.raw_total_bytes().await {
-        *hub.raw_bytes.lock().unwrap() = Some(n);
+    if let Ok(b) = db.raw_total_bytes().await {
+        *hub.raw_bytes.lock().unwrap() = Some(b);
     }
 }
 
@@ -69,7 +70,10 @@ async fn refresh_stats(hub: &state::Hub, db: &db::Db) {
 pub async fn prune(hub: &state::Hub, db: &db::Db) {
     let s = &hub.config.storage;
     let now = state::unix_now();
-    let raw_before = (s.raw_retention_days > 0).then(|| ((now - s.raw_retention_days as f64 * 86_400.0) / 3600.0) as i64);
+    // With S3 the local copies are handled by the uploader; this only drops
+    // files past the archive retention (the bucket lifecycle deletes them there).
+    let raw_days = hub.config.s3.as_ref().map_or(s.raw_retention_days, |s3| s3.retention_days);
+    let raw_before = (raw_days > 0).then(|| ((now - raw_days as f64 * 86_400.0) / 3600.0) as i64);
     let history_before = (s.history_retention_days > 0).then_some(now - s.history_retention_days as f64 * 86_400.0);
     match db.prune(raw_before, history_before).await {
         Ok(paths) => {
@@ -77,7 +81,7 @@ pub async fn prune(hub: &state::Hub, db: &db::Db) {
                 let dir = hub.config.server.data_dir.clone();
                 let n = paths.len();
                 let _ = tokio::task::spawn_blocking(move || recorder::delete_files(&dir, &paths)).await;
-                eprintln!("[storage] deleted {n} raw file(s) older than {} days", s.raw_retention_days);
+                eprintln!("[storage] dropped {n} raw file(s) older than {raw_days} days");
             }
         }
         Err(e) => eprintln!("[storage] prune failed: {e}"),
@@ -109,6 +113,7 @@ pub async fn start(config: config::Config) -> std::io::Result<Running> {
     tokio::spawn(caster::serve(hub.clone(), ntrip));
     tokio::spawn(web::serve(hub.clone(), db.clone(), web));
     tokio::spawn(sync::run(hub.clone()));
+    tokio::spawn(s3::run(hub.clone(), db.clone()));
 
     let ticker = hub.clone();
     tokio::spawn(async move {

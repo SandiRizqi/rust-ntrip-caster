@@ -47,12 +47,7 @@ fn report(hub: &Hub, mountpoint: &str, cur: &mut Current) {
     cur.flushed = Instant::now();
     cur.reported = Instant::now();
     if let Ok(meta) = std::fs::metadata(&cur.abs) {
-        hub.store(DbOp::RawFile(RawFile {
-            mountpoint: mountpoint.into(),
-            hour: cur.hour,
-            path: cur.rel.clone(),
-            bytes: meta.len(),
-        }));
+        hub.store(DbOp::RawFile(RawFile::recording(mountpoint, cur.hour, cur.rel.clone(), meta.len())));
     }
 }
 
