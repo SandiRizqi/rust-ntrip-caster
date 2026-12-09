@@ -1,7 +1,7 @@
 # Task List - rust-ntrip-caster Completed & Pending Work
 
 **Date:** 2026-12-09  
-**Status:** All tasks complete - SSRF protection added, tests passing
+**Status:** All tasks complete - SSRF protection added, tests passing, documentation complete
 
 ## Task 1: S3 Upload Verification - COMPLETE
 
@@ -155,7 +155,7 @@ test sync::tests::rejects_duplicate_usernames ... ok
 | Task | Status | Notes |
 |------|--------|-------|
 | Task 1 (S3 Upload) | COMPLETE | 4 new tests, docs updated |
-| Task 2 (Test Coverage) | COMPLETE | All edge cases covered |
+| Task 2 (Test Coverage) | COMPLETE | All edge cases covered (63 tests) |
 | Task 3 (Django Sync) | COMPLETE | 4 new tests, docs updated |
 | Task 4 (Docs) | COMPLETE | README.md updated with S3 & troubleshooting |
 
