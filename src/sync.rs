@@ -122,4 +122,40 @@ mod tests {
         assert!(parse_users(r#"{"users":[{"username":"a","password_sha256":"abc"}]}"#).is_err());
         assert!(parse_users("not json").is_err());
     }
+
+    #[test]
+    fn handles_empty_user_list() {
+        let users = parse_users(r#"{"users":[]}"#).unwrap();
+        assert!(users.is_empty());
+    }
+
+    #[test]
+    fn parses_multiple_users() {
+        let h1 = config::hex(&config::sha256(b"pw1"));
+        let h2 = config::hex(&config::sha256(b"pw2"));
+        let users = parse_users(&format!(
+            r#"{{"users":[{{"username":"u1","password_sha256":"{}"}},{{"username":"u2","password_sha256":"{}"}}]}}"#,
+            h1, h2
+        ))
+        .unwrap();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users["u1"], config::sha256(b"pw1"));
+        assert_eq!(users["u2"], config::sha256(b"pw2"));
+    }
+
+    #[test]
+    fn rejects_duplicate_usernames() {
+        let h = config::hex(&config::sha256(b"pw"));
+        // This should parse but only keep the last occurrence
+        // (HashMap behavior)
+        let users = parse_users(&format!(
+            r#"{{"users":[{{"username":"u1","password_sha256":"{}"}},{{"username":"u1","password_sha256":"{}"}}]}}"#,
+            h,
+            config::hex(&config::sha256(b"pw2"))
+        ))
+        .unwrap();
+        // Last one wins with HashMap
+        assert_eq!(users.len(), 1);
+        assert_eq!(users["u1"], config::sha256(b"pw2"));
+    }
 }

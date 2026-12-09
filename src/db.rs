@@ -509,6 +509,37 @@ mod tests {
     }
 
     #[test]
+    fn upload_marked_deleted_when_file_grows() {
+        rt().block_on(async {
+            let db = open("upload_grow").await;
+            let rec = |hour, bytes| DbOp::RawFile(RawFile::recording("K", hour, format!("raw/K/{hour}"), bytes));
+            db.apply(vec![rec(10, 100)]).await.unwrap();
+            assert!(db.mark_uploaded("K", 10, 100, 1.0).await.unwrap());
+
+            // File grows after upload - should be marked for re-upload
+            db.apply(vec![rec(10, 150)]).await.unwrap();
+            let pending = db.pending_uploads(20, 10).await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].hour, 10);
+            assert!(pending[0].local); // Still on local disk for re-upload
+        });
+    }
+
+    #[test]
+    fn prune_removes_only_old_files() {
+        rt().block_on(async {
+            let db = open("prune").await;
+            let rec = |hour, bytes| DbOp::RawFile(RawFile::recording("K", hour, format!("raw/K/{hour}"), bytes));
+            db.apply(vec![rec(100, 100), rec(200, 200), rec(300, 300)]).await.unwrap();
+
+            // Prune files before hour 200
+            let paths = db.prune(Some(200), None).await.unwrap();
+            assert_eq!(paths, ["raw/K/100"]);
+            assert_eq!(db.raw_files("K", None).await.unwrap().len(), 2);
+        });
+    }
+
+    #[test]
     fn adds_new_columns_to_an_old_database() {
         rt().block_on(async {
             let dir = std::env::temp_dir().join(format!("ntrip-db-old-{}", std::process::id()));

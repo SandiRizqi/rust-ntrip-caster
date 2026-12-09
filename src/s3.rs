@@ -381,4 +381,35 @@ mod tests {
         let (url, host, uri) = c.location(&c.key_for("raw/K/x.rtcm3"));
         assert_eq!((url.as_str(), host.as_str(), uri.as_str()), ("http://127.0.0.1:9000/rtk-raw/a%20b/K/x.rtcm3", "127.0.0.1:9000", "/rtk-raw/a%20b/K/x.rtcm3"));
     }
+
+    #[test]
+    fn sign_with_path_style_endpoint() {
+        let creds = example_creds();
+        let h = sign(
+            "GET",
+            "127.0.0.1:9000",
+            "/rtk-raw/raw/KBN01/file.rtcm3",
+            "",
+            &[],
+            "UNSIGNED",
+            &creds,
+            "ap-southeast-3",
+            1_700_000_000,
+        );
+        let auth = &h.iter().find(|(k, _)| k == "authorization").unwrap().1;
+        assert!(auth.starts_with("AWS4-HMAC-SHA256"));
+    }
+}
+
+#[cfg(test)]
+mod mock_server_tests {
+    use super::*;
+
+    #[test]
+    fn uri_encode_preserves_slash_when_requested() {
+        assert_eq!(uri_encode("a/b", true), "a/b");
+        assert_eq!(uri_encode("a b", false), "a%20b");
+        assert_eq!(uri_encode("a/b c", false), "a%2Fb%20c");
+        assert_eq!(uri_encode("a/b c", true), "a/b%20c");
+    }
 }
