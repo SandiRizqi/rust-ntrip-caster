@@ -16,6 +16,10 @@ struct Caster {
 fn start(name: &str) -> Caster {
     let dir = std::env::temp_dir().join(format!("ntrip-e2e-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    start_in(&dir)
+}
+
+fn start_in(dir: &std::path::Path) -> Caster {
     let text = format!(
         "[server]\nntrip_listen = \"127.0.0.1:0\"\nweb_listen = \"127.0.0.1:0\"\ndata_dir = {dir:?}\ncaster_name = \"Test RTK\"\n\
          [admin]\nusername = \"admin\"\npassword = \"{}\"\n\
@@ -244,4 +248,87 @@ fn reconnecting_base_replaces_the_old_connection() {
     let payload = sample_stream();
     second.write_all(&payload).unwrap();
     assert_eq!(read_until(&mut again, |b| b.len() >= payload.len()), payload);
+}
+
+fn status(c: &Caster) -> serde_json::Value {
+    let r = http_get(c.web, "/api/status", Some("admin:admin-pw"));
+    serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+}
+
+fn http_body(addr: SocketAddr, path: &str) -> (String, Vec<u8>) {
+    let mut s = connect(addr);
+    write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {}\r\n\r\n", b64("admin:admin-pw")).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    (String::from_utf8_lossy(&out[..end]).into_owned(), out[end..].to_vec())
+}
+
+#[test]
+fn records_raw_rtcm_and_keeps_history_across_restart() {
+    let dir = std::env::temp_dir().join(format!("ntrip-e2e-persist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let c = start_in(&dir);
+
+    let mut base = connect(c.ntrip);
+    base.write_all(b"SOURCE base1 /KBN01\r\n\r\n").unwrap();
+    read_until(&mut base, |b| contains(b, b"\r\n\r\n"));
+    let payload = sample_stream();
+    base.write_all(&payload).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    base.write_all(&payload).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    drop(base); // the recorder flushes and reports the final size
+
+    let want = payload.len() * 2;
+    let listing = wait_for(|| {
+        let (_, body) = http_body(c.web, "/api/raw?mount=KBN01");
+        let v: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        (v["days"][0]["bytes"].as_u64() == Some(want as u64)).then_some(v)
+    });
+    let day = listing["days"][0]["day"].as_str().unwrap().to_string();
+    let hour = listing["days"][0]["hours"][0]["hour"].as_i64().unwrap();
+
+    let (head, body) = http_body(c.web, &format!("/raw/KBN01/{day}.rtcm3"));
+    assert!(head.starts_with("HTTP/1.1 200") && head.contains("attachment; filename=\"KBN01_"), "{head}");
+    assert_eq!(body, [payload.clone(), payload.clone()].concat(), "download is the exact stream");
+    let (_, hour_body) = http_body(c.web, &format!("/raw/KBN01/{day}/{hour:02}.rtcm3"));
+    assert_eq!(hour_body.len(), want);
+    assert!(http_body(c.web, "/raw/KBN02/2026-01-01.rtcm3").0.starts_with("HTTP/1.1 404"));
+    assert!(http_body(c.web, "/raw/NOPE/2026-01-01.rtcm3").0.starts_with("HTTP/1.1 404"));
+    assert!(http_get(c.web, &format!("/raw/KBN01/{day}.rtcm3"), None).starts_with("HTTP/1.1 401"));
+    wait_for(|| (status(&c)["bases"][0]["status"] == "offline").then_some(()));
+
+    // Rover session is stored when it ends.
+    let mut base = connect(c.ntrip);
+    base.write_all(b"SOURCE base1 /KBN01\r\n\r\n").unwrap();
+    read_until(&mut base, |b| contains(b, b"\r\n\r\n"));
+    let mut rover = connect(c.ntrip);
+    write!(rover, "GET /KBN01 HTTP/1.0\r\nAuthorization: Basic {}\r\n\r\n", b64("andi:rover-pw")).unwrap();
+    read_until(&mut rover, |b| contains(b, b"\r\n\r\n"));
+    drop(rover);
+    let sessions = wait_for(|| {
+        let (_, body) = http_body(c.web, "/api/rover-sessions");
+        let v: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        (v.as_array()?.len() == 1).then_some(v)
+    });
+    assert_eq!(sessions[0]["username"], "andi");
+    drop(base);
+    wait_for(|| (status(&c)["bases"][0]["status"] == "offline").then_some(()));
+    std::thread::sleep(Duration::from_millis(300)); // let the writer commit
+    drop(c);
+
+    // Restart on the same data folder.
+    let c = start_in(&dir);
+    let s = status(&c);
+    let kbn01 = s["bases"].as_array().unwrap().iter().find(|b| b["mountpoint"] == "KBN01").unwrap();
+    assert_eq!(kbn01["status"], "offline", "known base, not \"never connected\"");
+    assert!(kbn01["last_seen"].is_number());
+    let kinds: Vec<&str> = s["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"base_disconnected") && kinds.iter().filter(|k| **k == "caster_started").count() == 2, "{kinds:?}");
+    let (_, body) = http_body(c.web, "/api/raw?mount=KBN01");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["days"][0]["bytes"].as_u64(), Some(want as u64));
+    let (_, body) = http_body(c.web, "/api/rover-sessions");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()[0]["username"], "andi");
 }

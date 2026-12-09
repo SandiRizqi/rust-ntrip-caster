@@ -4,7 +4,11 @@ Caster NTRIP kecil untuk base RTK kebun, dengan halaman status. Satu binary Rust
 
 - **Base** (Emlid atau receiver lain) mengirim koreksi RTCM 3 ke caster lewat NTRIP 1 (`SOURCE`) atau NTRIP 2 (`POST`).
 - **Rover** (Terestria Phone RTK, Emlid rover, dll.) mengambil koreksi lewat NTRIP 1/2 dengan akun dari Django.
-- **Halaman status** (`https://rtk.domain-anda/`): status tiap base, satelit, posisi yang dikirim base vs posisi terdaftar, uptime 24 jam, rover yang tersambung, riwayat gangguan.
+- **Halaman status** (`https://rtk.domain-anda/`): peta base (warna sesuai status, jangkauan 10 km),
+  status tiap base, satelit, posisi yang dikirim base vs posisi terdaftar, uptime 24 jam / 7 hari / 30 hari,
+  rover yang tersambung, riwayat sesi rover, riwayat gangguan.
+- **Penyimpanan**: riwayat di SQLite (`caster.db`), tetap ada setelah restart; aliran RTCM tiap base
+  direkam per jam untuk **post-processing** dan bisa diunduh dari halaman status.
 
 Detail keputusan desain ada di [SPEC.md](SPEC.md).
 
@@ -29,7 +33,7 @@ menguji caster dan halaman status, bukan untuk RTK.
 | Region | Asia Pacific (Jakarta) `ap-southeast-3` |
 | Tipe | `t4g.micro` (ARM) atau `t3.micro` — cukup untuk 20 base + puluhan rover |
 | OS | Ubuntu Server 24.04 LTS |
-| Disk | 10 GB gp3 |
+| Disk | gp3, ±(jumlah base × 3 GB × hari retensi / 30) + 10 GB. 20 base, 30 hari → **80 GB** |
 | IP | Pasang **Elastic IP**, supaya alamat tidak berubah saat instance restart |
 
 **Security group (inbound):**
@@ -88,6 +92,32 @@ sudo systemctl reload caddy
 
 Buka `https://rtk.domain-anda/` dan login dengan user `[admin]`. Login yang 10 kali
 salah dalam 5 menit diblokir 5 menit per IP (berlaku juga untuk login NTRIP).
+
+## Data untuk post-processing (PPK)
+
+Caster merekam aliran RTCM tiap base apa adanya, satu file per jam (UTC):
+
+```
+/var/lib/ntrip-caster/raw/KBN01/2026-12-09/KBN01_20261209_1300.rtcm3
+```
+
+Di halaman status, buka kartu base → **Raw data for post-processing** → klik tanggal untuk
+mengunduh satu hari (semua jam digabung). Satu jam: `https://rtk.domain-anda/raw/KBN01/2026-12-09/13.rtcm3`.
+
+Ubah ke RINEX dengan **Emlid Studio** (Convert → RTCM3) atau RTKLIB `convbin`:
+
+```
+convbin -r rtcm3 -tr 2026/12/09 00:00:00 KBN01_20261209.rtcm3 -o KBN01.obs -n KBN01.nav
+```
+
+`-tr` (perkiraan waktu) wajib untuk RTCM. Base harus mengirim **MSM4 atau MSM7** (berisi fase
+carrier); MSM4 1 Hz sudah cukup untuk PPK. Koordinat base untuk PPK = koordinat di config.
+
+Retensi diatur di `[storage]`: file mentah default 30 hari, riwayat default 365 hari.
+Untuk arsip lebih lama, salin folder `raw/` ke S3 (mis. `aws s3 sync` harian dengan lifecycle ke Glacier).
+
+**Backup riwayat:** `sqlite3 /var/lib/ntrip-caster/caster.db ".backup /tmp/caster-backup.db"`,
+atau snapshot EBS terjadwal.
 
 ## Setelan Emlid sebagai base
 

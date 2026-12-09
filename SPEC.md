@@ -68,13 +68,29 @@ Per base:
 UI: `GET /` (HTML), `GET /api/status` (JSON) — Basic auth admin; `GET /healthz` tanpa login.
 Teks UI dalam bahasa Inggris. Dilayani di `127.0.0.1:8080`, dibuka ke luar lewat Caddy (HTTPS).
 
+### Penyimpanan (v1.1)
+- **SQLite** `data_dir/caster.db`: kejadian, status per menit per base (uptime 24 j / 7 h / 30 h),
+  status terakhir base (last seen + posisi terakhir), sesi rover yang selesai, indeks file mentah.
+  Restart (termasuk kill paksa) tidak menghapus riwayat; base yang pernah tersambung tampil
+  `offline`, bukan `never`. Menit saat caster mati tidak tercatat dan tidak dihitung di uptime.
+- **RTCM mentah per jam per base** `data_dir/raw/<MOUNT>/<YYYY-MM-DD>/<MOUNT>_<YYYYMMDD>_<HH>00.rtcm3`
+  (UTC), persis seperti yang dikirim base, untuk post-processing (Emlid Studio / RTKLIB → RINEX).
+  Bisa diunduh per hari atau per jam dari halaman status (login admin).
+- Retensi: file mentah `raw_retention_days` (default 30), riwayat `history_retention_days` (default 365).
+- Data yang belum di-flush (≤ 5 s) bisa hilang bila proses dibunuh paksa.
+
+### Peta (v1.1)
+Peta Leaflet (citra satelit Esri / OpenStreetMap) dengan marker per base berwarna sesuai status,
+lingkaran jangkauan 10 km, popup ringkas, tombol "Map" di tiap kartu. Butuh internet di browser
+(library & tile dari CDN).
+
 ## 3. Non-goals v1
 Koreksi jaringan (VRS/MAX), NTRIP over TLS di port 2101, notifikasi, edit base dari UI,
-scope per company, penyimpanan data RINEX.
+scope per company, konversi RINEX di server, arsip ke S3.
 
 ## 4. Tech
 - Rust stable (1.95), satu binary. Crate: `tokio`, `serde`, `serde_json`, `toml`,
-  `sha2`, `base64`, `ureq` (HTTPS ke Django). HTTP UI ditulis sendiri (kecil).
+  `sha2`, `base64`, `ureq` (HTTPS ke Django), `sqlx` (SQLite). HTTP UI ditulis sendiri (kecil).
 - Config TOML (`config.example.toml`). Password admin/base: `salt$sha256hex`,
   dibuat dengan `ntrip-caster hash-password`.
 - Kunci Django dari env `NTRIP_DJANGO_KEY` (bukan di file config).
@@ -96,6 +112,9 @@ src/rtcm.rs      parser frame RTCM3, 1005/1006, MSM, CRC24Q
 src/geo.rs       WGS84 geodetic <-> ECEF, ENU
 src/ntrip.rs     parsing request NTRIP, Basic auth, chunked, GGA, sourcetable
 src/state.rs     status base & rover, event log, uptime
+src/db.rs        SQLite (riwayat)
+src/recorder.rs  rekam RTCM per jam
+src/timeutil.rs  tanggal UTC
 src/caster.rs    server NTRIP (tokio)
 src/web.rs       UI + JSON status
 src/sync.rs      sinkron user dari Django

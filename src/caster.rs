@@ -124,6 +124,9 @@ async fn handle(hub: Arc<Hub>, mut stream: TcpStream, peer: SocketAddr) {
 
 async fn run_base(hub: Arc<Hub>, mut stream: TcpStream, peer: SocketAddr, mountpoint: String, first: Vec<u8>, chunked: bool) {
     let (id, tx) = hub.base_connected(&mountpoint, peer);
+    if hub.config.storage.record_raw {
+        crate::recorder::spawn(hub.clone(), mountpoint.clone(), tx.subscribe());
+    }
     let idle = Duration::from_secs(hub.config.server.idle_timeout_secs);
     let mut scanner = Scanner::default();
     let mut decoder = chunked.then(ntrip::Chunked::default);

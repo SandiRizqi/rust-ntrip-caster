@@ -1,24 +1,27 @@
 //! Shared caster state: base streams, rover sessions, users, events.
 
 use crate::config::{self, Config};
+use crate::db::{self, DbOp};
 use crate::geo;
 use crate::rtcm::{self, Frame, StationPosition, CONSTELLATIONS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 pub type Chunk = Arc<[u8]>;
+
+/// Uptime % over 7 and 30 days per base.
+pub type UptimeStats = HashMap<String, (Option<f64>, Option<f64>)>;
 
 const EVENT_CAP: usize = 1000;
 const UPTIME_MINUTES: usize = 24 * 60;
 const MIN_SATELLITES: u32 = 10;
-const POSITION_MSG_MAX_AGE: Duration = Duration::from_secs(60);
+const POSITION_MSG_MAX_AGE: f64 = 60.0;
 const AUTH_WINDOW: Duration = Duration::from_secs(300);
 const AUTH_MAX_FAILURES: u32 = 10;
 
@@ -55,13 +58,17 @@ pub struct BaseRuntime {
     rate_bps: f64,
     msgs: BTreeMap<u16, MsgStat>,
     sats: [Option<(u32, Instant)>; 6],
-    position: Option<(StationPosition, Instant)>,
+    /// Last reported position and the unix time it was received.
+    position: Option<(StationPosition, f64)>,
     crc_errors: u64,
     ever_connected: bool,
     stalled: bool,
     offset_warned: bool,
-    /// Per-minute samples, oldest first: 0 offline, 1 online, 2 stalled.
-    uptime: VecDeque<u8>,
+    /// Bytes received in the current minute.
+    minute_bytes: u64,
+    /// Per-minute samples (minute = unix / 60), oldest first:
+    /// 0 offline, 1 online, 2 no data.
+    uptime: VecDeque<(i64, u8)>,
 }
 
 impl BaseRuntime {
@@ -77,6 +84,14 @@ pub struct RoverSession {
     pub since: (Instant, f64),
     pub bytes: u64,
     pub last_fix: Option<((f64, f64), Instant)>,
+}
+
+/// History loaded from the database at start-up.
+#[derive(Default)]
+pub struct Loaded {
+    pub events: Vec<Event>,
+    pub minutes: HashMap<String, Vec<(i64, u8)>>,
+    pub states: Vec<db::BaseState>,
 }
 
 #[derive(Default, Clone)]
@@ -97,13 +112,34 @@ pub struct Hub {
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     next_id: AtomicU64,
     started: f64,
+    db: Option<mpsc::UnboundedSender<DbOp>>,
+    last_minute: Mutex<i64>,
+    /// Uptime % over 7 and 30 days per base, refreshed every minute from the database.
+    uptime_stats: Mutex<UptimeStats>,
+    /// Size of all recorded raw files, refreshed every minute.
+    pub raw_bytes: Mutex<Option<i64>>,
 }
 
 impl Hub {
-    pub fn new(config: Config) -> Arc<Hub> {
+    /// `db`: where history is written; `None` keeps everything in memory (tests).
+    pub fn new(config: Config, loaded: Loaded, db: Option<mpsc::UnboundedSender<DbOp>>) -> Arc<Hub> {
         let mut bases = HashMap::new();
+        let now_minute = (unix_now() / 60.0) as i64;
         for b in &config.bases {
-            bases.insert(b.mountpoint.clone(), BaseRuntime::default());
+            let mut rt = BaseRuntime::default();
+            if let Some(m) = loaded.minutes.get(&b.mountpoint) {
+                rt.uptime = m.iter().copied().filter(|(t, _)| *t > now_minute - UPTIME_MINUTES as i64).collect();
+            }
+            if let Some(st) = loaded.states.iter().find(|s| s.mountpoint == b.mountpoint) {
+                rt.ever_connected = true;
+                rt.last_seen_unix = st.last_seen;
+                rt.position = st.position.map(|(ecef, t)| (StationPosition { station_id: 0, ecef, antenna_height: None }, t));
+            }
+            bases.insert(b.mountpoint.clone(), rt);
+        }
+        let mut events: VecDeque<Event> = loaded.events.into();
+        while events.len() > EVENT_CAP {
+            events.pop_front();
         }
         let hub = Hub {
             config,
@@ -111,12 +147,15 @@ impl Hub {
             rovers: Mutex::new(HashMap::new()),
             users: RwLock::new(HashMap::new()),
             sync: Mutex::new(SyncStatus::default()),
-            events: Mutex::new(VecDeque::new()),
+            events: Mutex::new(events),
             failures: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             started: unix_now(),
+            db,
+            last_minute: Mutex::new(now_minute),
+            uptime_stats: Mutex::new(HashMap::new()),
+            raw_bytes: Mutex::new(None),
         };
-        hub.load_events();
         hub.event("", "caster_started", "");
         Arc::new(hub)
     }
@@ -127,31 +166,15 @@ impl Hub {
 
     // ---------- events ----------
 
-    fn events_path(&self) -> std::path::PathBuf {
-        self.config.server.data_dir.join("events.jsonl")
-    }
-
-    fn load_events(&self) {
-        let Ok(text) = std::fs::read_to_string(self.events_path()) else { return };
-        let mut ev = self.events.lock().unwrap();
-        for line in text.lines() {
-            if let Ok(e) = serde_json::from_str::<Event>(line) {
-                ev.push_back(e);
-                if ev.len() > EVENT_CAP {
-                    ev.pop_front();
-                }
-            }
+    pub fn store(&self, op: DbOp) {
+        if let Some(tx) = &self.db {
+            let _ = tx.send(op);
         }
     }
 
     pub fn event(&self, mountpoint: &str, kind: &str, detail: &str) {
         let e = Event { ts: unix_now(), mountpoint: mountpoint.into(), kind: kind.into(), detail: detail.into() };
-        if let Ok(line) = serde_json::to_string(&e) {
-            let _ = std::fs::create_dir_all(&self.config.server.data_dir);
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.events_path()) {
-                let _ = writeln!(f, "{line}");
-            }
-        }
+        self.store(DbOp::Event(e.clone()));
         eprintln!("[event] {} {} {}", e.mountpoint, e.kind, e.detail);
         let mut ev = self.events.lock().unwrap();
         ev.push_back(e);
@@ -251,6 +274,11 @@ impl Hub {
             b.stalled = false;
             b.rate_bps = 0.0;
             b.rate_window = None;
+            self.store(DbOp::BaseState(db::BaseState {
+                mountpoint: mountpoint.into(),
+                last_seen: b.last_seen_unix,
+                position: b.position.map(|(p, t)| (p.ecef, t)),
+            }));
             b.connected_at.take().map(|(t, _)| t.elapsed())
         };
         let mut detail = reason.to_string();
@@ -274,6 +302,7 @@ impl Hub {
             b.last_data = Some(now);
             b.last_seen_unix = Some(unix_now());
             b.bytes_total += bytes as u64;
+            b.minute_bytes += bytes as u64;
             b.crc_errors = crc_errors;
             if b.stalled {
                 b.stalled = false;
@@ -307,7 +336,7 @@ impl Hub {
                     b.sats[c] = Some((n, now));
                 }
                 if let Some(p) = rtcm::station_position(f) {
-                    b.position = Some((p, now));
+                    b.position = Some((p, unix_now()));
                     if let Some(cfg) = self.config.base(mountpoint) {
                         let (h, _) = offset(cfg, &p);
                         let warn = h > self.config.server.position_warn_m;
@@ -341,8 +370,9 @@ impl Hub {
         bases.get(mountpoint)?.sender.as_ref().map(|s| s.subscribe())
     }
 
-    /// Called every second: stalled detection. Every minute: uptime samples.
-    pub fn tick(&self, minute: bool) {
+    /// Called every second: stalled detection, and a per-minute sample when
+    /// the clock minute changes.
+    pub fn tick(&self) {
         let stale = Duration::from_secs(self.config.server.stale_after_secs);
         let mut stalled = Vec::new();
         {
@@ -355,19 +385,70 @@ impl Hub {
                         stalled.push(m.clone());
                     }
                 }
-                // No uptime history for a base that never connected: "never" says it all.
-                if minute && b.ever_connected {
-                    let sample = if !b.is_connected() { 0 } else if b.stalled { 2 } else { 1 };
-                    b.uptime.push_back(sample);
-                    if b.uptime.len() > UPTIME_MINUTES {
-                        b.uptime.pop_front();
-                    }
-                }
             }
         }
         for m in stalled {
             self.event(&m, "base_stalled", &format!("no data for more than {} s", stale.as_secs()));
         }
+        let minute = (unix_now() / 60.0) as i64;
+        let finished = {
+            let mut last = self.last_minute.lock().unwrap();
+            let f = (minute > *last).then_some(*last);
+            *last = minute;
+            f
+        };
+        if let Some(m) = finished {
+            self.minute_sample(m);
+        }
+    }
+
+    /// Records the state of every base for `minute` (unix time / 60) and
+    /// stores it, together with each connected base's last state.
+    pub fn minute_sample(&self, minute: i64) {
+        let mut rows = Vec::new();
+        let mut states = Vec::new();
+        {
+            let mut bases = self.bases.lock().unwrap();
+            for cfg in &self.config.bases {
+                let Some(b) = bases.get_mut(&cfg.mountpoint) else { continue };
+                // No history for a base that never connected: "never" says it all.
+                if !b.ever_connected {
+                    continue;
+                }
+                let state = if !b.is_connected() { 0 } else if b.stalled { 2 } else { 1 };
+                b.uptime.push_back((minute, state));
+                while b.uptime.front().is_some_and(|(t, _)| *t <= minute - UPTIME_MINUTES as i64) {
+                    b.uptime.pop_front();
+                }
+                let fresh = |t: &Instant| t.elapsed() < Duration::from_secs(90);
+                let sats: u32 = b.sats.iter().flatten().filter(|(_, t)| fresh(t)).map(|(n, _)| n).sum();
+                rows.push(db::Minute {
+                    mountpoint: cfg.mountpoint.clone(),
+                    minute,
+                    state,
+                    bytes: std::mem::take(&mut b.minute_bytes),
+                    satellites: (state == 1).then_some(sats),
+                    h_offset: b.position.as_ref().filter(|_| state == 1).map(|(p, _)| offset(cfg, p).0),
+                });
+                if b.is_connected() {
+                    states.push(db::BaseState {
+                        mountpoint: cfg.mountpoint.clone(),
+                        last_seen: b.last_seen_unix,
+                        position: b.position.map(|(p, t)| (p.ecef, t)),
+                    });
+                }
+            }
+        }
+        if !rows.is_empty() {
+            self.store(DbOp::Minutes(rows));
+        }
+        for st in states {
+            self.store(DbOp::BaseState(st));
+        }
+    }
+
+    pub fn set_uptime_stats(&self, stats: UptimeStats) {
+        *self.uptime_stats.lock().unwrap() = stats;
     }
 
     /// Sourcetable lines for bases that are online and sending data.
@@ -439,7 +520,19 @@ impl Hub {
     }
 
     pub fn rover_disconnected(&self, id: u64) {
-        self.rovers.lock().unwrap().remove(&id);
+        let Some(r) = self.rovers.lock().unwrap().remove(&id) else { return };
+        let distance = r.last_fix.and_then(|((la, lo), _)| {
+            self.config.base(&r.mountpoint).map(|b| geo::distance_km(la, lo, b.lat, b.lon))
+        });
+        self.store(DbOp::RoverSession(db::RoverSessionRow {
+            username: r.username,
+            mountpoint: r.mountpoint,
+            ip: r.ip.to_string(),
+            start_ts: r.since.1,
+            end_ts: unix_now(),
+            bytes: r.bytes,
+            distance_km: distance,
+        }));
     }
 
     // ---------- status for the web page ----------
@@ -447,6 +540,8 @@ impl Hub {
     pub fn status_json(&self) -> Value {
         let now_unix = unix_now();
         let stale = self.config.server.stale_after_secs;
+        let now_minute = (now_unix / 60.0) as i64;
+        let uptime_stats = self.uptime_stats.lock().unwrap().clone();
         let rovers = self.rovers.lock().unwrap();
         let bases = self.bases.lock().unwrap();
         let mut base_list = Vec::new();
@@ -482,14 +577,14 @@ impl Hub {
                     "station_id": p.station_id,
                     "horizontal_offset_m": hz,
                     "vertical_offset_m": vt,
-                    "age_s": t.elapsed().as_secs_f64(),
+                    "age_s": now_unix - t,
                 });
                 if hz > self.config.server.position_warn_m {
                     issues.push(format!("Reported position is {hz:.2} m from the registered position (base moved or wrong coordinates)"));
                 }
             }
             if status == "online" {
-                if b.position.as_ref().is_none_or(|(_, t)| t.elapsed() >= POSITION_MSG_MAX_AGE) {
+                if b.position.as_ref().is_none_or(|(_, t)| now_unix - t >= POSITION_MSG_MAX_AGE) {
                     issues.push("No station position message (1005/1006) in the last 60 s".into());
                 }
                 if total < MIN_SATELLITES && b.connected_at.is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(30)) {
@@ -505,8 +600,18 @@ impl Hub {
                     "age_s": s.last.map(|l| l.elapsed().as_secs_f64()),
                 }))
                 .collect();
-            let up: Vec<u8> = b.uptime.iter().copied().collect();
-            let up_pct = if up.is_empty() { None } else { Some(up.iter().filter(|&&s| s == 1).count() as f64 * 100.0 / up.len() as f64) };
+            // Last 24 h aligned to clock minutes, oldest first; null = no record
+            // (caster not running, or base not yet known).
+            let first = now_minute - UPTIME_MINUTES as i64;
+            let mut up: Vec<Option<u8>> = vec![None; UPTIME_MINUTES];
+            for (t, st) in &b.uptime {
+                if *t >= first && *t < now_minute {
+                    up[(*t - first) as usize] = Some(*st);
+                }
+            }
+            let known: Vec<u8> = up.iter().flatten().copied().collect();
+            let up_pct = if known.is_empty() { None } else { Some(known.iter().filter(|&&s| s == 1).count() as f64 * 100.0 / known.len() as f64) };
+            let (up7, up30) = uptime_stats.get(&cfg.mountpoint).copied().unwrap_or((None, None));
             let rover_count = rovers.values().filter(|r| r.mountpoint == cfg.mountpoint).count();
             base_list.push(json!({
                 "mountpoint": cfg.mountpoint,
@@ -527,6 +632,8 @@ impl Hub {
                 "messages": messages,
                 "uptime_minutes": up,
                 "uptime_pct": up_pct,
+                "uptime_7d_pct": up7,
+                "uptime_30d_pct": up30,
                 "rovers": rover_count,
             }));
         }
@@ -567,6 +674,13 @@ impl Hub {
                 "static_users": self.config.rovers.len(),
             },
             "events": events,
+            "storage": {
+                "database": self.db.is_some(),
+                "record_raw": self.config.storage.record_raw,
+                "raw_retention_days": self.config.storage.raw_retention_days,
+                "history_retention_days": self.config.storage.history_retention_days,
+                "raw_bytes": *self.raw_bytes.lock().unwrap(),
+            },
         })
     }
 }
@@ -625,7 +739,7 @@ pub mod tests {
 
     #[test]
     fn base_auth_checks_password_and_optional_username() {
-        let hub = Hub::new(test_config(&temp_dir("auth")));
+        let hub = Hub::new(test_config(&temp_dir("auth")), Loaded::default(), None);
         assert!(hub.check_base("KBN01", None, "base1"));
         assert!(hub.check_base("KBN01", Some("anything"), "base1"));
         assert!(!hub.check_base("KBN01", None, "base2"));
@@ -636,7 +750,7 @@ pub mod tests {
 
     #[test]
     fn rover_auth_uses_static_and_synced_users() {
-        let hub = Hub::new(test_config(&temp_dir("rover")));
+        let hub = Hub::new(test_config(&temp_dir("rover")), Loaded::default(), None);
         assert!(hub.check_rover("tester", "rover-pw"));
         assert!(!hub.check_rover("andi", "tok"));
         hub.set_users(HashMap::from([("andi".to_string(), config::sha256(b"tok"))]));
@@ -648,7 +762,7 @@ pub mod tests {
 
     #[test]
     fn brute_force_is_blocked_after_ten_failures() {
-        let hub = Hub::new(test_config(&temp_dir("bf")));
+        let hub = Hub::new(test_config(&temp_dir("bf")), Loaded::default(), None);
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
         for _ in 0..9 {
             hub.auth_failed(ip);
@@ -663,7 +777,8 @@ pub mod tests {
     #[test]
     fn status_tracks_connect_data_position_offset_and_disconnect() {
         let dir = temp_dir("status");
-        let hub = Hub::new(test_config(&dir));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let hub = Hub::new(test_config(&dir), Loaded::default(), Some(tx));
         let s = hub.status_json();
         assert_eq!(s["bases"][0]["status"], "never");
         assert!(hub.sourcetable_lines().is_empty());
@@ -695,21 +810,64 @@ pub mod tests {
         let s = hub.status_json();
         assert_eq!(s["bases"][0]["status"], "offline");
         assert_eq!(s["bases"][0]["rate_bps"], 0.0);
-        hub.tick(true);
+        let minute = (unix_now() / 60.0) as i64 - 1;
+        hub.minute_sample(minute);
         let s = hub.status_json();
-        assert_eq!(s["bases"][0]["uptime_minutes"], json!([0]));
-        assert_eq!(s["bases"][1]["uptime_minutes"], json!([]), "never-connected base has no samples");
+        let up = s["bases"][0]["uptime_minutes"].as_array().unwrap();
+        assert_eq!(up.len(), 1440);
+        assert_eq!(up[1439], 0, "last finished minute: offline");
+        assert!(up[..1439].iter().all(|v| v.is_null()));
+        assert!(s["bases"][1]["uptime_minutes"].as_array().unwrap().iter().all(|v| v.is_null()), "never-connected base has no samples");
         let kinds: Vec<String> = hub.events().into_iter().map(|e| e.kind).collect();
         assert!(kinds.ends_with(&["base_connected".into(), "position_offset".into(), "base_disconnected".into()]), "{kinds:?}");
 
-        // Events survive a restart.
-        let again = Hub::new(test_config(&dir));
+        // Everything worth keeping went to the database channel.
+        let mut ops = Vec::new();
+        while let Ok(op) = rx.try_recv() {
+            ops.push(op);
+        }
+        assert!(ops.iter().any(|o| matches!(o, DbOp::Event(e) if e.kind == "position_offset")));
+        let state = ops.iter().find_map(|o| match o { DbOp::BaseState(s) => Some(s.clone()), _ => None }).unwrap();
+        let stored = state.position.unwrap().0;
+        assert!(stored.iter().zip(p).all(|(a, b)| (a - b).abs() < 1e-3), "RTCM keeps 0.1 mm: {stored:?}");
+        assert!(ops.iter().any(|o| matches!(o, DbOp::Minutes(m) if m[0].minute == minute && m[0].state == 0)));
+
+        // A restart with that history: offline (not "never"), last position and uptime kept.
+        let loaded = Loaded {
+            events: hub.events(),
+            minutes: HashMap::from([("KBN01".to_string(), vec![(minute, 1)])]),
+            states: vec![state],
+        };
+        let again = Hub::new(test_config(&dir), loaded, None);
+        let s = again.status_json();
+        assert_eq!(s["bases"][0]["status"], "offline");
+        assert!((s["bases"][0]["position"]["horizontal_offset_m"].as_f64().unwrap() - 2.0).abs() < 0.01);
+        assert_eq!(s["bases"][0]["uptime_minutes"][1439], 1);
         assert!(again.events().iter().any(|e| e.kind == "position_offset"));
     }
 
     #[test]
+    fn rover_session_is_stored_when_it_ends() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let hub = Hub::new(test_config(&temp_dir("rs")), Loaded::default(), Some(tx));
+        let id = hub.rover_connected("andi", "KBN01", "1.2.3.4".parse().unwrap());
+        hub.rover_sent(id, 500);
+        hub.rover_position(id, (-0.6, 117.1));
+        hub.rover_disconnected(id);
+        let mut found = None;
+        while let Ok(op) = rx.try_recv() {
+            if let DbOp::RoverSession(r) = op {
+                found = Some(r);
+            }
+        }
+        let r = found.unwrap();
+        assert_eq!((r.username.as_str(), r.bytes), ("andi", 500));
+        assert!((r.distance_km.unwrap() - 11.1).abs() < 0.2);
+    }
+
+    #[test]
     fn newer_connection_replaces_older_one() {
-        let hub = Hub::new(test_config(&temp_dir("replace")));
+        let hub = Hub::new(test_config(&temp_dir("replace")), Loaded::default(), None);
         let (old, old_tx) = hub.base_connected("KBN01", addr());
         let mut rx = old_tx.subscribe();
         let (new, _tx) = hub.base_connected("KBN01", addr());
@@ -724,13 +882,14 @@ pub mod tests {
 
     #[test]
     fn stalled_and_resumed() {
-        let hub = Hub::new(test_config(&temp_dir("stall")));
+        let hub = Hub::new(test_config(&temp_dir("stall")), Loaded::default(), None);
         let (id, _tx) = hub.base_connected("KBN01", addr());
         hub.base_data("KBN01", id, 10, &[], 0);
         std::thread::sleep(Duration::from_millis(1100));
-        hub.tick(true);
+        hub.tick();
+        hub.minute_sample((unix_now() / 60.0) as i64 - 1);
         assert_eq!(hub.status_json()["bases"][0]["status"], "stalled");
-        assert_eq!(hub.status_json()["bases"][0]["uptime_minutes"][0], 2);
+        assert_eq!(hub.status_json()["bases"][0]["uptime_minutes"][1439], 2);
         hub.base_data("KBN01", id, 10, &[], 0);
         assert_eq!(hub.status_json()["bases"][0]["status"], "online");
         let kinds: Vec<String> = hub.events().into_iter().map(|e| e.kind).collect();

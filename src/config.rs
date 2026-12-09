@@ -11,6 +11,8 @@ pub struct Config {
     pub server: Server,
     pub admin: Admin,
     pub django: Option<Django>,
+    #[serde(default)]
+    pub storage: Storage,
     #[serde(default, rename = "base")]
     pub bases: Vec<Base>,
     #[serde(default, rename = "rover")]
@@ -56,6 +58,38 @@ pub struct Django {
     /// Environment variable holding the caster key sent as `X-Caster-Key`.
     #[serde(default = "default_key_env")]
     pub key_env: String,
+}
+
+/// What is kept on disk (in `data_dir`): `caster.db` (SQLite: events,
+/// per-minute status, rover sessions) and `raw/` (RTCM per base per hour).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Storage {
+    /// Record each base's RTCM stream to hourly files for post-processing.
+    #[serde(default = "default_true")]
+    pub record_raw: bool,
+    /// Delete raw files older than this many days (0 = keep forever).
+    #[serde(default = "default_raw_days")]
+    pub raw_retention_days: u64,
+    /// Delete events, per-minute status and rover sessions older than this (0 = keep forever).
+    #[serde(default = "default_history_days")]
+    pub history_retention_days: u64,
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Storage { record_raw: true, raw_retention_days: default_raw_days(), history_retention_days: default_history_days() }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_raw_days() -> u64 {
+    30
+}
+fn default_history_days() -> u64 {
+    365
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -246,6 +280,8 @@ mod tests {
         assert_eq!(c.bases[0].country, "IDN");
         assert!(c.base("KBN01").is_some());
         assert!(c.django.is_none());
+        assert!(c.storage.record_raw);
+        assert_eq!((c.storage.raw_retention_days, c.storage.history_retention_days), (30, 365));
     }
 
     #[test]
