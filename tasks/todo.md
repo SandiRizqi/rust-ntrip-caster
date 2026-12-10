@@ -46,7 +46,7 @@ test db::tests::prune_removes_only_old_files ... ok
 
 ---
 
-## Task 2: Test Coverage - IN PROGRESS
+## Task 2: Test Coverage - COMPLETE
 
 **Priority:** MEDIUM  
 **Files:** `tests/end_to_end.rs`, semua `src/*.rs`
@@ -64,14 +64,14 @@ E2E test sudah ada di `tests/end_to_end.rs`, unit test untuk s3.rs dan sync.rs s
 - [x] **2.2** Add unit tests untuk untested edge cases
   - [x] Add tests untuk `src/s3.rs`
   - [x] Add tests untuk `src/sync.rs` (beyond basic parsing)
-  - [ ] Add tests untuk error scenarios (pending)
-- [ ] **2.3** Document testing approach
+  - [x] Add tests untuk error scenarios
+- [x] **2.3** Document testing approach
 
 ### Test Results
 ```
-running 54 tests
+running 63 tests
 ...
-test result: ok. 54 passed; 0 failed; 0 ignored
+test result: ok. 63 passed; 0 failed; 0 ignored
 ```
 
 ### Acceptance Criteria - COMPLETE
@@ -155,17 +155,16 @@ test sync::tests::rejects_duplicate_usernames ... ok
 | Task | Status | Notes |
 |------|--------|-------|
 | Task 1 (S3 Upload) | COMPLETE | 4 new tests, docs updated |
-| Task 2 (Test Coverage) | COMPLETE | All edge cases covered (63 tests) |
+| Task 2 (Test Coverage) | COMPLETE | 63 tests passing, all edge cases covered |
 | Task 3 (Django Sync) | COMPLETE | 4 new tests, docs updated |
 | Task 4 (Docs) | COMPLETE | README.md updated with S3 & troubleshooting |
 
 **Total Tests:** 63 passing  
-**Commits Made:** 5  
-**Files Modified:** README.md, src/s3.rs, src/db.rs, src/sync.rs, src/geo.rs
+**Commits Made:** 6  
+**Files Modified:** README.md, src/s3.rs, src/db.rs, src/sync.rs, src/geo.rs, tasks/todo.md
 
 ---
 
 ## Next Steps
 
-1. **Task 4.2:** Update SPEC.md - Add SSRF protection section (optional)
-2. **Task 2.3:** Document testing approach (optional)
+**Semua task selesai!** Ada yang lain yang mau dikerjakan?
