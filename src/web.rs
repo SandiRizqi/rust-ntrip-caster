@@ -7,6 +7,7 @@
 //! - `GET /api/raw?mount=KBN01`               recorded RTCM per day / hour
 //! - `GET /raw/KBN01/2026-12-09.rtcm3`        one UTC day of RTCM (hours joined)
 //! - `GET /raw/KBN01/2026-12-09/13.rtcm3`     one hour
+//! - `GET /api/coverage?from=…&to=…`         parts of a time range each base has
 //! - `GET /raw/KBN01.rtcm3?from=…&to=…`       any time range, cut and joined
 //! - `GET /healthz`                           no login
 //!
@@ -146,7 +147,7 @@ pub async fn handle(hub: Arc<Hub>, db: Db, mut stream: TcpStream, peer: SocketAd
         }
         match (rest, rest.strip_prefix("raw/")) {
             ("bases", _) => match parse_range(query) {
-                Ok((from, to)) => match rover_bases(&hub, &db, from, to).await {
+                Ok((from, to)) => match coverage(&hub, &db, from, to).await {
                     Ok(v) => json_reply(v),
                     Err(e) => server_error(e),
                 },
@@ -175,6 +176,13 @@ pub async fn handle(hub: Arc<Hub>, db: Db, mut stream: TcpStream, peer: SocketAd
                     }))
                     .collect::<Vec<_>>())),
                 Err(e) => server_error(e),
+            },
+            "/api/coverage" => match parse_range(query) {
+                Ok((from, to)) => match coverage(&hub, &db, from, to).await {
+                    Ok(v) => json_reply(v),
+                    Err(e) => server_error(e),
+                },
+                Err(e) => bad_request(&e),
             },
             "/api/raw" => match query_param(query, "mount").filter(|m| hub.config.base(m).is_some()) {
                 None => reply("404 Not Found", "text/plain", b"Unknown base\n".to_vec()),
@@ -363,19 +371,24 @@ fn recorded_parts(hours: &[i64], minutes: &[(i64, u8)], from: i64, to: i64) -> V
     out
 }
 
-async fn rover_bases(hub: &Hub, db: &Db, from: i64, to: i64) -> Result<serde_json::Value, sqlx::Error> {
-    let end = to.min(crate::state::unix_now() as i64); // nothing is recorded in the future
+async fn coverage(hub: &Hub, db: &Db, from: i64, to: i64) -> Result<serde_json::Value, sqlx::Error> {
+    let now = crate::state::unix_now() as i64;
+    let end = to.min(now); // nothing is recorded in the future
     let mut bases = Vec::new();
     for b in &hub.config.bases {
         let files = db.raw_files_between(&b.mountpoint, from.div_euclid(3600), (to - 1).div_euclid(3600) + 1).await?;
         let mut hours: Vec<i64> = locate(hub, &files).await.iter().map(|(h, _, _)| *h).collect();
         hours.sort();
-        let minutes = db.minutes_between(&b.mountpoint, from.div_euclid(60), to.div_euclid(60) + 1).await?;
+        let mut minutes = db.minutes_between(&b.mountpoint, from.div_euclid(60), to.div_euclid(60) + 1).await?;
+        let online = hub.is_usable(&b.mountpoint);
+        if online {
+            minutes.push((now.div_euclid(60), 1)); // not in the history until it is over
+        }
         let parts = recorded_parts(&hours, &minutes, from, end);
         bases.push(json!({
             "mountpoint": b.mountpoint, "name": b.name,
             "lat": b.lat, "lon": b.lon, "height": b.height,
-            "online": hub.is_usable(&b.mountpoint),
+            "online": online,
             "available": parts.iter().map(|(a, b)| json!({"from": a, "to": b})).collect::<Vec<_>>(),
         }));
     }

@@ -718,6 +718,8 @@ impl Hub {
         events.truncate(200);
         json!({
             "caster": self.config.server.caster_name,
+            "ntrip_ports": self.config.server.ntrip_listen.iter().filter_map(|a| a.rsplit(':').next()?.parse::<u16>().ok()).collect::<Vec<_>>(),
+            "nearest_mountpoint": crate::ntrip::NEAREST,
             "now": now_unix,
             "started": self.started,
             "bases": base_list,

@@ -4,99 +4,176 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RTK Base Status</title>
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
   integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
   integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <style>
   :root {
-    --bg: #0f172a; --panel: #1e293b; --line: #334155; --text: #e2e8f0; --muted: #94a3b8;
-    --ok: #22c55e; --warn: #eab308; --stall: #f97316; --bad: #ef4444; --none: #64748b; --accent: #38bdf8;
+    color-scheme: light dark;
+    --bg: #f4f5f3; --panel: #ffffff; --line: #dfe2dc; --text: #1c211d; --muted: #5d665f; --accent: #1f6b45; --on-accent: #ffffff; --tint: #e7f0ea;
+    --ok: #0ca30c; --warn: #fab219; --stall: #ec835a; --bad: #d03b3b; --none: #9aa39c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141815; --panel: #1d231f; --line: #343c36; --text: #e9ede9; --muted: #a3ada5; --accent: #74c69a; --on-accent: #10231a; --tint: #24332a; --none: #6c756e; }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  main, .bar-in { max-width: 1280px; margin: 0 auto; padding: 0 20px; }
   a { color: var(--accent); }
-  header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; padding: 16px 20px; border-bottom: 1px solid var(--line); }
-  h1 { font-size: 18px; margin: 0; }
-  h2 { font-size: 15px; margin: 28px 20px 10px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  header { background: var(--panel); border-bottom: 1px solid var(--line); }
+  .top { display: flex; flex-wrap: wrap; gap: 4px 20px; align-items: center; justify-content: space-between; padding-top: 14px; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 17px; margin: 24px 0 10px; }
+  h3 { font-size: 16px; margin: 0; }
   .muted { color: var(--muted); }
-  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); font-size: 13px; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex: none; }
+  .small { font-size: 13px; }
+  .state { display: inline-flex; align-items: center; gap: 7px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }
   .s-online { background: var(--ok); } .s-warning { background: var(--warn); } .s-stalled { background: var(--stall); }
   .s-offline { background: var(--bad); } .s-never { background: var(--none); }
-  #map { height: 440px; margin: 0 20px; border-radius: 10px; border: 1px solid var(--line); background: #0b1220; }
-  .map-tools { font-size: 13px; font-weight: 400; display: inline-flex; gap: 6px; align-items: center; }
-  .leaflet-popup-content { font: 13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; margin: 10px 12px; }
-  .leaflet-popup-content b { font-size: 14px; }
-  .leaflet-tooltip.lbl { background: rgba(15,23,42,.85); color: #e2e8f0; border: 1px solid #334155; box-shadow: none; font-weight: 600; padding: 1px 6px; }
+  nav { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; margin-top: 8px; }
+  nav button { font: inherit; background: none; border: 0; border-bottom: 3px solid transparent; color: var(--muted); padding: 10px 12px; cursor: pointer; white-space: nowrap; }
+  nav button:focus-visible { outline-offset: -2px; }
+  nav button[aria-selected="true"] { color: var(--text); font-weight: 600; border-color: var(--accent); }
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin-top: 20px; }
+  .tile { padding: 14px 18px; } .tile + .tile { border-left: 1px solid var(--line); }
+  .tile b { display: block; font-size: 26px; line-height: 1.2; font-weight: 600; }
+  .notice { margin-top: 16px; padding: 10px 14px; border: 1px solid var(--bad); border-radius: 8px; background: var(--panel); }
+  [hidden] { display: none !important; }
+  #map { height: 420px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); z-index: 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; }
+  .between { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; }
+  .leaflet-popup-content { font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; margin: 12px 14px; }
+  .leaflet-tooltip.lbl { background: rgba(20,24,21,.85); color: #fff; border: 0; box-shadow: none; font-weight: 600; padding: 1px 6px; }
   .leaflet-tooltip.lbl::before { display: none; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; padding: 0 20px; }
-  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; border-left-width: 4px; scroll-margin-top: 12px; }
-  .card.flash { outline: 2px solid var(--accent); }
-  .card.b-online { border-left-color: var(--ok); } .card.b-warning { border-left-color: var(--warn); }
-  .card.b-stalled { border-left-color: var(--stall); } .card.b-offline { border-left-color: var(--bad); } .card.b-never { border-left-color: var(--none); }
-  .card h3 { margin: 0; font-size: 15px; display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
-  .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin-top: 8px; font-size: 13px; }
-  .kv span:nth-child(odd) { color: var(--muted); }
-  .issues { margin: 8px 0 0; padding: 6px 10px; border-radius: 6px; background: rgba(239,68,68,.12); color: #fecaca; font-size: 13px; list-style: none; }
-  .issues.warn { background: rgba(234,179,8,.12); color: #fde68a; }
-  .issues li + li { margin-top: 3px; }
-  .bar { display: flex; height: 14px; gap: 1px; margin-top: 8px; }
-  .bar i { flex: 1; border-radius: 1px; }
-  .btn { background: none; border: 1px solid var(--line); color: var(--accent); border-radius: 6px; padding: 1px 8px; font-size: 12px; cursor: pointer; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr)); gap: 14px; align-items: start; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; scroll-margin-top: 12px; }
+  .panel.flash { outline: 2px solid var(--accent); }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 10px 0 0; font-size: 14px; }
+  .kv dt { color: var(--muted); } .kv dd { margin: 0; overflow-wrap: anywhere; }
+  .issues { margin: 10px 0 0; padding: 0; list-style: none; font-size: 14px; }
+  .issues li { padding-left: 18px; position: relative; } .issues li::before { content: "!"; position: absolute; left: 4px; font-weight: 700; color: var(--bad); }
+  .uptime { display: flex; height: 18px; gap: 2px; margin-top: 12px; }
+  .uptime i { flex: 1; border-radius: 2px; }
+  .cover { position: relative; height: 14px; min-width: 90px; margin-top: 4px; border-radius: 3px; background: var(--line); overflow: hidden; }
+  .cover i { position: absolute; top: 0; bottom: 0; background: var(--accent); }
+  .btn { font: inherit; font-size: 14px; display: inline-block; background: none; border: 1px solid var(--line); color: var(--accent); border-radius: 6px; padding: 5px 12px; cursor: pointer; text-decoration: none; }
   .btn:hover { border-color: var(--accent); }
-  details { margin-top: 8px; font-size: 13px; } summary { cursor: pointer; color: var(--muted); }
-  table { width: calc(100% - 40px); margin: 0 20px; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; }
-  .inner { width: 100%; margin: 6px 0 0; }
-  select { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
-  .alert { display: none; margin: 12px 20px 0; padding: 8px 12px; border-radius: 6px; background: rgba(239,68,68,.15); color: #fecaca; }
-  footer { padding: 24px 20px; }
+  .btn[aria-pressed="true"] { background: var(--tint); border-color: var(--accent); }
+  .btn.main { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  details { margin-top: 12px; font-size: 14px; } summary { cursor: pointer; color: var(--accent); }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 12px 8px 0; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; white-space: nowrap; } tr:last-child td { border-bottom: 0; }
+  td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td:last-child:has(.btn) { text-align: right; padding-right: 0; }
+  th.wide { width: 60%; }
+  label.f { display: grid; gap: 4px; color: var(--muted); font-size: 14px; }
+  select, input[type="datetime-local"] { font: inherit; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+  code { font: 14px ui-monospace, Consolas, monospace; background: var(--tint); border-radius: 4px; padding: 2px 6px; }
+  footer { padding: 24px 0 32px; }
+  @media (max-width: 720px) {
+    .tiles { grid-template-columns: 1fr 1fr; } .tile:nth-child(3) { border-left: 0; } .tile:nth-child(n+3) { border-top: 1px solid var(--line); }
+    th.wide { width: auto; } .panel { padding: 14px; } .cover { min-width: 60px; }
+    #map { height: 320px; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <h1 id="title">RTK Base Status</h1>
-  <span class="pill" id="summary">Loading…</span>
-  <span class="pill" id="login"></span>
-  <span class="muted" id="updated"></span>
-</header>
-<div id="err" class="alert"></div>
-<div id="s3err" class="alert"></div>
+<header><div class="bar-in">
+  <div class="top">
+    <h1 id="title">RTK Base Status</h1>
+    <div class="small"><span class="state" id="login"></span></div>
+  </div>
+  <nav role="tablist" id="tabs">
+    <button role="tab" data-tab="bases">Bases</button>
+    <button role="tab" data-tab="data">Base data</button>
+    <button role="tab" data-tab="rovers">Rovers</button>
+    <button role="tab" data-tab="events">Events</button>
+    <button role="tab" data-tab="connect">Connection settings</button>
+  </nav>
+</div></header>
+<main>
+<div id="err" class="notice" role="alert" hidden></div>
+<div id="s3err" class="notice" role="alert" hidden></div>
 
-<h2>Map
-  <label class="map-tools"><input type="checkbox" id="ranges" checked> 10 km working range</label>
-  <span class="muted map-tools">Phone RTK works best within about 10 km of a base.</span>
-</h2>
-<div id="map"></div>
+<section id="tab-bases" role="tabpanel">
+  <div class="tiles">
+    <div class="tile"><b id="n-online">–</b><span class="muted">bases online</span></div>
+    <div class="tile"><b id="n-attention">–</b><span class="muted">need attention</span></div>
+    <div class="tile"><b id="n-rovers">–</b><span class="muted">rovers connected</span></div>
+    <div class="tile"><b id="n-stored">–</b><span class="muted">base data stored</span></div>
+  </div>
+  <div class="between"><h2>Map</h2>
+    <label class="small"><input type="checkbox" id="ranges" checked> Show the 10 km range where Phone RTK works best</label></div>
+  <div id="map"></div>
+  <h2>Base status</h2>
+  <div class="grid" id="bases"></div>
+</section>
 
-<h2>Bases</h2>
-<div class="grid" id="bases"></div>
+<section id="tab-data" role="tabpanel" hidden>
+  <h2>Download a time range</h2>
+  <div class="panel">
+    <div class="row">
+      <label class="f">From <input type="datetime-local" id="from" step="1"></label>
+      <label class="f">To <input type="datetime-local" id="to" step="1"></label>
+      <span class="row" id="quick" style="gap:6px">
+        <button class="btn" data-min="15">Last 15 min</button>
+        <button class="btn" data-min="60">Last hour</button>
+        <button class="btn" data-min="240">Last 4 hours</button>
+        <button class="btn" data-min="1440">Last 24 hours</button>
+      </span>
+    </div>
+    <p class="small muted" id="range-note" style="margin:10px 0 0"></p>
+    <div class="scroll" style="margin-top:8px"><table>
+      <thead><tr><th>Base</th><th class="wide">Recorded</th><th></th></tr></thead>
+      <tbody id="coverage"></tbody>
+    </table></div>
+    <p class="small muted" style="margin:10px 0 0">One RTCM 3 file, cut to the exact time and joined across hours. Convert it to RINEX with Emlid Studio or RTKLIB (RTKCONV or convbin).</p>
+  </div>
+  <h2>Full days</h2>
+  <div class="panel">
+    <label>Base <select id="day-base"></select></label>
+    <div id="days" style="margin-top:8px"></div>
+  </div>
+</section>
 
-<h2>Connected rovers <span class="muted" id="rover-count"></span></h2>
-<table>
-  <thead><tr><th>User</th><th>Base</th><th>Connected</th><th>Data sent</th><th>Distance to base</th><th>IP</th></tr></thead>
-  <tbody id="rovers"></tbody>
-</table>
+<section id="tab-rovers" role="tabpanel" hidden>
+  <h2>Connected now</h2>
+  <div class="panel scroll"><table>
+    <thead><tr><th>User</th><th>Base</th><th>Connected for</th><th>Data sent</th><th>Distance to base</th><th>IP address</th></tr></thead>
+    <tbody id="rovers"></tbody>
+  </table></div>
+  <h2>Recent sessions</h2>
+  <div class="panel scroll"><table>
+    <thead><tr><th>User</th><th>Base</th><th>Start</th><th>Duration</th><th>Data sent</th><th>Distance to base</th><th>IP address</th></tr></thead>
+    <tbody id="sessions"></tbody>
+  </table></div>
+</section>
 
-<h2>Recent rover sessions</h2>
-<table>
-  <thead><tr><th>User</th><th>Base</th><th>Start</th><th>Duration</th><th>Data sent</th><th>Distance to base</th><th>IP</th></tr></thead>
-  <tbody id="sessions"></tbody>
-</table>
+<section id="tab-events" role="tabpanel" hidden>
+  <div class="between"><h2>Events</h2><label>Base <select id="filter"><option value="">All bases</option></select></label></div>
+  <div class="panel scroll"><table>
+    <thead><tr><th>Time</th><th>Base</th><th>Event</th><th>Detail</th></tr></thead>
+    <tbody id="events"></tbody>
+  </table></div>
+</section>
 
-<h2>Event history
-  <select id="filter"><option value="">All bases</option></select>
-</h2>
-<table>
-  <thead><tr><th>Time</th><th>Base</th><th>Event</th><th>Detail</th></tr></thead>
-  <tbody id="events"></tbody>
-</table>
-<footer class="muted">
-  <div>Refreshes every 5 seconds. Uptime bars show the last 24 hours (one bar = 15 minutes; grey = no record, e.g. the caster was not running).</div>
-  <div id="storage"></div>
-</footer>
+<section id="tab-connect" role="tabpanel" hidden>
+  <h2>Terestria</h2>
+  <div class="panel"><p style="margin:0">In the Phone RTK settings, replace the InaCORS host with the one below and use your Terestria account. Port and mountpoint stay the same.</p>
+    <dl class="kv" id="conn-rover"></dl></div>
+  <h2>Base receiver (Emlid and others)</h2>
+  <div class="panel"><p style="margin:0">Send RTCM 3 corrections to this caster (NTRIP caster output).</p>
+    <dl class="kv" id="conn-base"></dl></div>
+</section>
+
+<footer class="small muted"><div id="updated"></div><div id="storage"></div></footer>
+</main>
 
 <script>
 "use strict";
@@ -105,6 +182,7 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 // Built from origin + path: a page opened as http://user:pass@host/ would
 // otherwise resolve URLs with credentials, which fetch() rejects.
 const BASE_URL = location.origin + location.pathname.replace(/[^/]*$/, "");
+const get = (path) => fetch(BASE_URL + path, { cache: "no-store", credentials: "same-origin" });
 
 function ago(sec) {
   if (sec == null) return "—";
@@ -125,20 +203,37 @@ const time = (ts) => (ts ? new Date(ts * 1000).toLocaleString() : "—");
 const pct = (v) => (v == null ? "—" : v.toFixed(1) + " %");
 
 const LABEL = { online: "Online", warning: "Online with issues", stalled: "No data", offline: "Offline", never: "Never connected" };
-const COLOR = { online: "#22c55e", warning: "#eab308", stalled: "#f97316", offline: "#ef4444", never: "#64748b" };
+const COLOR = { online: "#0ca30c", warning: "#fab219", stalled: "#ec835a", offline: "#d03b3b", never: "#9aa39c" };
 const EVENT = {
   base_connected: "Connected", base_disconnected: "Disconnected", base_stalled: "Data stopped",
   base_resumed: "Data resumed", position_offset: "Position offset", position_ok: "Position OK",
   caster_started: "Caster started", caster_stopped: "Caster stopped", raw_record_error: "Recording error",
 };
 const shown = (b) => (b.status === "online" && b.issues.length ? "warning" : b.status);
+const badge = (st) => `<span class="state small"><span class="dot s-${st}"></span>${LABEL[st]}</span>`;
+const empty = (cols, text) => `<tr><td colspan="${cols}" class="muted">${text}</td></tr>`;
+let lastData = null;
+
+// ---------- tabs ----------
+const TABS = ["bases", "data", "rovers", "events", "connect"];
+function openTab(name) {
+  if (!TABS.includes(name)) name = "bases";
+  TABS.forEach((t) => { $("tab-" + t).hidden = t !== name; });
+  document.querySelectorAll("#tabs button").forEach((b) => b.setAttribute("aria-selected", b.dataset.tab === name));
+  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+  if (name === "bases" && map) { map.invalidateSize(); if (lastData) updateMap(lastData.bases); }
+  if (name === "data") { loadCoverage(); loadDays(); }
+  if (name === "rovers") refreshSessions();
+}
+$("tabs").addEventListener("click", (e) => { if (e.target.dataset.tab) openTab(e.target.dataset.tab); });
+window.addEventListener("hashchange", () => openTab(location.hash.slice(1)));
 
 // ---------- map ----------
 let map = null, markers = {}, ranges = {}, fitted = false;
 
 function initMap() {
   if (!window.L) {
-    $("map").innerHTML = '<div class="muted" style="padding:16px">Map library could not be loaded (no internet access from this browser?).</div>';
+    $("map").innerHTML = '<div class="muted" style="padding:16px">The map could not be loaded. It needs internet access from this browser.</div>';
     return;
   }
   map = L.map("map", { zoomControl: true, attributionControl: true }).setView([-1.0, 115.0], 6);
@@ -158,29 +253,27 @@ function initMap() {
 
 function popupHtml(b) {
   const st = shown(b);
-  return `<b>${esc(b.mountpoint)}</b>${b.name ? " · " + esc(b.name) : ""}<br>
-    <span class="dot s-${st}"></span> ${LABEL[st]}<br>
-    ${b.issues.map((i) => "⚠ " + esc(i)).join("<br>")}${b.issues.length ? "<br>" : ""}
+  return `<b>${esc(b.mountpoint)}</b> ${esc(b.name)}<br>${badge(st)}<br>
+    ${b.issues.map((i) => esc(i) + "<br>").join("")}
     Last data: ${b.last_data_age_s != null ? ago(b.last_data_age_s) + " ago" : b.last_seen ? time(b.last_seen) : "—"}<br>
-    Satellites: ${b.satellites_total || "—"} · Rovers: ${b.rovers}<br>
-    Uptime 24 h / 7 d: ${pct(b.uptime_pct)} / ${pct(b.uptime_7d_pct)}<br>
-    <a href="#base-${encodeURIComponent(b.mountpoint)}" onclick="return showCard('${esc(b.mountpoint)}')">Show details</a>`;
+    Satellites: ${b.satellites_total || "—"}, rovers: ${b.rovers}<br>
+    <a href="#bases" onclick="return showCard('${esc(b.mountpoint)}')">Show details</a>`;
 }
 
 function updateMap(bases) {
-  if (!map) return;
+  if (!map || $("tab-bases").hidden) return;
   const pts = [];
   for (const b of bases) {
     const ll = [b.registered.lat, b.registered.lon];
     pts.push(ll);
-    const st = shown(b), color = COLOR[st];
+    const color = COLOR[shown(b)];
     let m = markers[b.mountpoint];
     if (!m) {
-      m = L.circleMarker(ll, { radius: 9, weight: 2, color: "#0f172a", fillOpacity: 0.95 }).addTo(map);
+      m = L.circleMarker(ll, { radius: 9, weight: 2, color: "#ffffff", fillOpacity: 1 }).addTo(map);
       m.bindTooltip(b.mountpoint, { permanent: true, direction: "right", offset: [10, 0], className: "lbl" });
       m.bindPopup("");
       markers[b.mountpoint] = m;
-      ranges[b.mountpoint] = L.circle(ll, { radius: 10000, weight: 1, fillOpacity: 0.06, interactive: false });
+      ranges[b.mountpoint] = L.circle(ll, { radius: 10000, weight: 1.5, fillOpacity: 0.08, interactive: false });
       if ($("ranges").checked) ranges[b.mountpoint].addTo(map);
     }
     m.setLatLng(ll).setStyle({ fillColor: color });
@@ -188,22 +281,21 @@ function updateMap(bases) {
     m.setPopupContent(popupHtml(b));
   }
   if (!fitted && pts.length) {
-    map.fitBounds(pts, { padding: [40, 40], maxZoom: 12 });
+    map.fitBounds(pts, { padding: [40, 40], maxZoom: 12, animate: false });
     fitted = true;
   }
 }
 
 function showOnMap(mount) {
   const m = markers[mount];
-  if (!m) return false;
+  if (!m) return;
   $("map").scrollIntoView({ behavior: "smooth", block: "center" });
   map.setView(m.getLatLng(), Math.max(map.getZoom(), 11));
   m.openPopup();
-  return false;
 }
 
 function showCard(mount) {
-  const el = document.getElementById("base-" + mount);
+  const el = $("base-" + mount);
   if (el) {
     el.scrollIntoView({ behavior: "smooth", block: "start" });
     el.classList.add("flash");
@@ -212,188 +304,231 @@ function showCard(mount) {
   return false;
 }
 
-// ---------- cards ----------
+// ---------- base cards ----------
 const openDetails = new Set();
-const rawCache = {};
 
 function uptimeBar(samples) {
-  const per = 15, bars = [];
+  const per = 30, bars = [], start = lastData.now - samples.length * 60;
   for (let i = 0; i < samples.length; i += per) {
     const s = samples.slice(i, i + per).filter((x) => x != null);
-    let color = "var(--line)";
+    let color = "var(--line)", text = "no record";
     if (s.length) {
       const up = s.filter((x) => x === 1).length / s.length;
       color = up >= 0.99 ? "var(--ok)" : up >= 0.5 ? "var(--warn)" : s.some((x) => x === 2) ? "var(--stall)" : "var(--bad)";
+      text = `sending ${Math.round(up * 100)} % of the time`;
     }
-    bars.push(`<i style="background:${color}"></i>`);
+    const at = new Date((start + i * 60) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    bars.push(`<i style="background:${color}" title="${at}: ${text}"></i>`);
   }
-  return `<div class="bar" title="Last 24 hours">${bars.join("")}</div>`;
-}
-
-function rawHtml(mount, data) {
-  if (!data.days.length) return `<div class="muted">No recorded data yet.</div>`;
-  const s3 = lastData && lastData.storage.s3;
-  const rows = data.days.slice(0, s3 ? 400 : 31).map((d) => {
-    const url = `${BASE_URL}raw/${encodeURIComponent(mount)}/${d.day}.rtcm3`;
-    return `<tr><td><a href="${url}" download>${d.day}</a></td><td>${d.hours.length} h</td><td>${bytes(d.bytes)}</td>` +
-      (s3 ? `<td>${d.in_s3 === d.hours.length ? "Yes" : d.in_s3 + " of " + d.hours.length + " h"}</td>` : "") + `</tr>`;
-  }).join("");
-  return `<div style="max-height:280px;overflow:auto"><table class="inner"><thead><tr><th>Day (UTC)</th><th>Hours</th><th>Size</th>${s3 ? "<th>In S3</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div>
-    <div class="muted" style="margin-top:4px">RTCM 3 as sent by the base. Convert to RINEX with Emlid Studio or RTKLIB (RTKCONV / convbin).</div>`;
-}
-
-async function loadRaw(mount) {
-  try {
-    const r = await fetch(`${BASE_URL}api/raw?mount=${encodeURIComponent(mount)}`, { cache: "no-store" });
-    rawCache[mount] = r.ok ? rawHtml(mount, await r.json()) : `<div class="muted">Cannot load (HTTP ${r.status}).</div>`;
-  } catch (e) {
-    rawCache[mount] = `<div class="muted">Cannot load: ${esc(e.message)}</div>`;
-  }
-  const el = document.getElementById("raw-" + mount);
-  if (el) el.innerHTML = rawCache[mount];
+  return `<div class="uptime" role="img" aria-label="Status over the last 24 hours">${bars.join("")}</div>
+    <div class="between small muted"><span>24 h ago</span><span>now</span></div>`;
 }
 
 function baseCard(b) {
-  const st = shown(b);
-  const sats = Object.entries(b.satellites).map(([k, v]) => `${esc(k)} ${v}`).join(", ") || "—";
-  const p = b.position;
-  let pos = "No position message yet";
-  if (p) {
-    pos = `${p.lat.toFixed(7)}, ${p.lon.toFixed(7)}, h ${p.height.toFixed(2)} m — offset ${p.horizontal_offset_m.toFixed(2)} m` +
-      (b.registered.height != null ? ` / vertical ${p.vertical_offset_m.toFixed(2)} m` : "") +
-      (p.age_s > 120 ? ` (received ${ago(p.age_s)} ago)` : "");
-  }
+  const st = shown(b), id = esc(b.mountpoint), p = b.position, known = b.status !== "never";
+  const sats = Object.entries(b.satellites).map(([k, v]) => `${esc(k)} ${v}`).join(", ");
+  const offset = p ? `${p.horizontal_offset_m.toFixed(2)} m horizontal` + (b.registered.height != null ? `, ${Math.abs(p.vertical_offset_m).toFixed(2)} m vertical` : "") : "No position message yet";
   const msgs = b.messages.map((m) =>
-    `<tr><td>${m.type}</td><td>${m.count}</td><td>${m.interval_s != null ? m.interval_s.toFixed(1) + " s" : "—"}</td><td>${ago(m.age_s)} ago</td></tr>`).join("");
-  const issueClass = st === "warning" ? "issues warn" : "issues";
-  const id = esc(b.mountpoint);
-  return `<div class="card b-${st}" id="base-${id}">
-    <h3><span>${id}${b.name ? ` <span class="muted">· ${esc(b.name)}</span>` : ""}</span>
-      <span style="display:flex;gap:6px;align-items:center">
-        <button class="btn" onclick="showOnMap('${id}')">Map</button>
-        <span class="pill"><span class="dot s-${st}"></span>${LABEL[st]}</span></span></h3>
-    ${b.issues.length ? `<ul class="${issueClass}">${b.issues.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : ""}
-    <div class="kv">
-      <span>Last data</span><span>${b.last_data_age_s != null ? ago(b.last_data_age_s) + " ago" : b.last_seen ? time(b.last_seen) : "—"}</span>
-      <span>Connected since</span><span>${b.connected_since ? time(b.connected_since) : "—"}</span>
-      <span>Data rate</span><span>${b.rate_bps ? Math.round(b.rate_bps) + " B/s" : "—"}</span>
-      <span>Satellites</span><span>${b.satellites_total ? b.satellites_total + " (" + sats + ")" : "—"}</span>
-      <span>Reported position</span><span>${esc(pos)}</span>
-      <span>Rovers</span><span>${b.rovers}</span>
-      <span>Uptime</span><span>24 h ${pct(b.uptime_pct)} · 7 d ${pct(b.uptime_7d_pct)} · 30 d ${pct(b.uptime_30d_pct)}</span>
-    </div>
-    ${uptimeBar(b.uptime_minutes)}
-    <details data-key="detail-${id}"><summary>Details</summary>
-      <div class="kv">
-        <span>Registered</span><span>${b.registered.lat}, ${b.registered.lon}${b.registered.height != null ? ", h " + b.registered.height + " m" : ""}</span>
-        <span>Base IP</span><span>${esc(b.remote_ip || "—")}</span>
-        <span>Received</span><span>${bytes(b.bytes_total)} since connect</span>
-        <span>CRC errors</span><span>${b.crc_errors}</span>
-      </div>
-      ${msgs ? `<table class="inner"><thead><tr><th>RTCM</th><th>Count</th><th>Every</th><th>Last</th></tr></thead><tbody>${msgs}</tbody></table>` : ""}
-    </details>
-    <details data-key="raw-${id}" data-mount="${id}"><summary>Raw data for post-processing</summary>
-      <div id="raw-${id}">${rawCache[b.mountpoint] || '<div class="muted">Loading…</div>'}</div>
-    </details>
-  </div>`;
+    `<tr><td class="num">${m.type}</td><td class="num">${m.count}</td><td class="num">${m.interval_s != null ? m.interval_s.toFixed(1) + " s" : "—"}</td><td class="num">${ago(m.age_s)} ago</td></tr>`).join("");
+  return `<article class="panel" id="base-${id}">
+    <div class="between"><h3>${id}${b.name ? ` <span class="muted" style="font-weight:400">${esc(b.name)}</span>` : ""}</h3>${badge(st)}</div>
+    ${known && b.issues.length ? `<ul class="issues">${b.issues.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : ""}
+    ${known ? `<dl class="kv">
+      <dt>Last data</dt><dd>${b.last_data_age_s != null ? ago(b.last_data_age_s) + " ago" : b.last_seen ? time(b.last_seen) : "—"}</dd>
+      <dt>Satellites</dt><dd>${b.satellites_total ? `${b.satellites_total} <span class="muted">(${sats})</span>` : "—"}</dd>
+      <dt>Distance from registered position</dt><dd>${offset}</dd>
+      <dt>Rovers now</dt><dd>${b.rovers}</dd>
+      <dt>Uptime</dt><dd>${pct(b.uptime_pct)} in 24 h, ${pct(b.uptime_7d_pct)} in 7 days, ${pct(b.uptime_30d_pct)} in 30 days</dd>
+    </dl>
+    ${uptimeBar(b.uptime_minutes)}` : `<p class="muted" style="margin:10px 0 0">Waiting for the base to connect. See <a href="#connect">Connection settings</a>.</p>`}
+    <div class="row" style="margin-top:12px">
+      <button class="btn" data-key="map-${id}" onclick="showOnMap('${id}')">Show on map</button>
+      ${known ? `<button class="btn" data-key="data-${id}" onclick="openTab('data')">Base data</button>` : ""}</div>
+    ${known ? `<details data-key="detail-${id}"><summary data-key="sum-${id}">Technical details</summary>
+      <dl class="kv">
+        <dt>Connected since</dt><dd>${b.connected_since ? time(b.connected_since) : "—"}</dd>
+        <dt>Data rate</dt><dd>${b.rate_bps ? Math.round(b.rate_bps) + " B/s" : "—"}</dd>
+        <dt>Received</dt><dd>${bytes(b.bytes_total)}</dd>
+        <dt>Registered</dt><dd>${b.registered.lat}, ${b.registered.lon}${b.registered.height != null ? `, height ${b.registered.height} m` : ""}</dd>
+        <dt>Reported</dt><dd>${p ? `${p.lat.toFixed(7)}, ${p.lon.toFixed(7)}, height ${p.height.toFixed(2)} m` + (p.age_s > 120 ? ` (${ago(p.age_s)} ago)` : "") : "—"}</dd>
+        <dt>IP address</dt><dd>${esc(b.remote_ip || "—")}</dd>
+        <dt>Damaged messages</dt><dd>${b.crc_errors}</dd>
+      </dl>
+      ${msgs ? `<div class="scroll"><table style="margin-top:8px"><thead><tr><th>RTCM</th><th>Count</th><th>Every</th><th>Last</th></tr></thead><tbody>${msgs}</tbody></table></div>` : ""}
+    </details>` : ""}
+  </article>`;
 }
 
-let lastData = null;
+function renderCards(d) {
+  const order = { offline: 0, stalled: 1, warning: 2, online: 3, never: 4 };
+  const bases = [...d.bases].sort((a, b) => order[shown(a)] - order[shown(b)] || a.mountpoint.localeCompare(b.mountpoint));
+  const focused = document.activeElement && document.activeElement.dataset.key; // keep the keyboard position
+  $("bases").innerHTML = bases.map(baseCard).join("") || `<p class="muted">No bases in the configuration yet.</p>`;
+  document.querySelectorAll("#bases details").forEach((el) => {
+    el.open = openDetails.has(el.dataset.key);
+    el.addEventListener("toggle", () => (el.open ? openDetails.add(el.dataset.key) : openDetails.delete(el.dataset.key)));
+  });
+  if (focused) document.querySelector(`#bases [data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+}
 
+// ---------- base data ----------
+const pad = (n) => String(n).padStart(2, "0");
+const toInput = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+const unixOf = (id) => Math.round(new Date($(id).value).getTime() / 1000);
+const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || "local time";
+let coverageRun = 0;
+
+function quickRange(min, btn) {
+  const now = new Date();
+  $("from").value = toInput(new Date(now - min * 60000));
+  $("to").value = toInput(now);
+  document.querySelectorAll("#quick button").forEach((b) => b.setAttribute("aria-pressed", b === btn));
+}
+
+async function loadCoverage() {
+  const from = unixOf("from"), to = unixOf("to"), run = ++coverageRun;
+  const problem = !from || !to ? "Enter both times." : to <= from ? "“To” must be later than “From”." : to - from > 86400 ? "The range can be at most 24 hours." : "";
+  const utc = (t) => new Date(t * 1000).toISOString().slice(0, 19).replace("T", " ");
+  $("range-note").textContent = problem || `Times are in ${ZONE}. In UTC: ${utc(from)} to ${utc(to)}.`;
+  if (problem) { $("coverage").innerHTML = ""; return; }
+  try {
+    const r = await get(`api/coverage?from=${from}&to=${to}`);
+    const d = r.ok ? await r.json() : null, error = r.ok ? "" : await r.text();
+    if (run !== coverageRun) return; // a newer range was chosen meanwhile
+    if (!d) throw new Error(error);
+    const share = (secs) => (secs / (to - from)) * 100;
+    $("coverage").innerHTML = d.bases.map((b) => {
+      const total = share(b.available.reduce((s, p) => s + p.to - p.from, 0));
+      const bars = b.available.map((p) => `<i style="left:${share(p.from - from)}%;width:${share(p.to - p.from)}%" title="${time(p.from)} to ${time(p.to)}"></i>`).join("");
+      return `<tr><td><b>${esc(b.mountpoint)}</b><div class="small muted">${esc(b.name)}</div></td>
+        <td><div class="cover" role="img" aria-label="${Math.round(total)} % recorded">${bars}</div>
+          <div class="small muted">${total ? total.toFixed(total < 10 ? 1 : 0) + " %" : "No data"}</div></td>
+        <td>${total ? `<a class="btn main" download href="${BASE_URL}raw/${encodeURIComponent(b.mountpoint)}.rtcm3?from=${from}&to=${to}" aria-label="Download ${esc(b.mountpoint)}">Download</a>` : ""}</td></tr>`;
+    }).join("") || empty(3, "No bases in the configuration yet.");
+  } catch (e) {
+    if (run === coverageRun) $("coverage").innerHTML = empty(3, "Cannot load: " + esc(e.message));
+  }
+}
+
+async function loadDays() {
+  const mount = $("day-base").value;
+  if (!mount) return;
+  try {
+    const r = await get(`api/raw?mount=${encodeURIComponent(mount)}`);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const { days } = await r.json(), s3 = lastData.storage.s3;
+    $("days").innerHTML = !days.length ? `<p class="muted">Nothing recorded for this base yet.</p>`
+      : `<div class="scroll" style="max-height:360px"><table><thead><tr><th>Day (UTC)</th><th>Hours with data</th><th>Size</th>${s3 ? "<th>In the S3 archive</th>" : ""}<th></th></tr></thead><tbody>` +
+        days.map((d) => `<tr><td class="num">${d.day}</td><td class="num">${d.hours.length} of 24</td><td class="num">${bytes(d.bytes)}</td>` +
+          (s3 ? `<td>${d.in_s3 === d.hours.length ? "Yes" : `${d.in_s3} of ${d.hours.length} hours`}</td>` : "") +
+          `<td><a class="btn" download href="${BASE_URL}raw/${encodeURIComponent(mount)}/${d.day}.rtcm3" aria-label="Download ${d.day}">Download</a></td></tr>`).join("") + `</tbody></table></div>`;
+  } catch (e) {
+    $("days").innerHTML = `<p class="muted">Cannot load: ${esc(e.message)}</p>`;
+  }
+}
+
+$("quick").addEventListener("click", (e) => {
+  if (e.target.dataset.min) { quickRange(+e.target.dataset.min, e.target); loadCoverage(); }
+});
+["from", "to"].forEach((id) => $(id).addEventListener("change", () => {
+  document.querySelectorAll("#quick button").forEach((b) => b.setAttribute("aria-pressed", false));
+  loadCoverage();
+}));
+$("day-base").addEventListener("change", loadDays);
+
+// ---------- rovers, events, settings ----------
 function renderEvents() {
   if (!lastData) return;
   const f = $("filter").value;
-  const rows = lastData.events.filter((e) => !f || e.mountpoint === f).slice(0, 200);
-  $("events").innerHTML = rows.map((e) =>
-    `<tr><td>${time(e.ts)}</td><td>${esc(e.mountpoint || "—")}</td><td>${esc(EVENT[e.kind] || e.kind)}</td><td>${esc(e.detail)}</td></tr>`).join("")
-    || `<tr><td colspan="4" class="muted">No events.</td></tr>`;
+  $("events").innerHTML = lastData.events.filter((e) => !f || e.mountpoint === f).map((e) =>
+    `<tr><td class="num">${time(e.ts)}</td><td>${esc(e.mountpoint || "—")}</td><td>${esc(EVENT[e.kind] || e.kind)}</td><td>${esc(e.detail)}</td></tr>`).join("")
+    || empty(4, "No events.");
+}
+
+function fillBases(sel, first, d) {
+  const html = first + d.bases.map((b) => `<option value="${esc(b.mountpoint)}">${esc(b.mountpoint)} ${esc(b.name)}</option>`).join("");
+  if (sel.dataset.html === html) return;
+  const cur = sel.value;
+  sel.innerHTML = sel.dataset.html = html;
+  if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+}
+
+function renderSettings(d) {
+  const host = `<dt>Host</dt><dd><code>${esc(location.hostname)}</code></dd>`;
+  const port = (p) => `<dt>Port</dt><dd><code>${d.ntrip_ports.includes(p) ? p : d.ntrip_ports[0]}</code></dd>`;
+  $("conn-rover").innerHTML = host + port(2001) + `
+    <dt>Mountpoint</dt><dd><code>${esc(d.nearest_mountpoint)}</code> Terestria picks it automatically. It sends the online base closest to the phone.</dd>
+    <dt>User name and password</dt><dd>${d.login.django ? "The same as for signing in to Terestria" : "An account from the caster configuration"}</dd>`;
+  $("conn-base").innerHTML = host + port(2101) + `
+    <dt>Mountpoint</dt><dd>${d.bases.map((b) => `<code>${esc(b.mountpoint)}</code>`).join(" ") || "Add the base to the caster configuration first"}</dd>
+    <dt>Password</dt><dd>The one set for that base in the caster configuration</dd>
+    <dt>RTCM messages</dt><dd>1006 every 10 s, MSM5 or MSM7 for all constellations every 1 s, and satellite orbits (1019, 1020, 1042, 1046) if the receiver can send them</dd>`;
 }
 
 function render(d) {
   lastData = d;
-  document.title = d.caster + " — RTK Base Status";
-  $("title").textContent = d.caster + " — RTK Base Status";
-  const counts = {};
-  d.bases.forEach((b) => { const s = shown(b); counts[s] = (counts[s] || 0) + 1; });
-  $("summary").innerHTML = ["online", "warning", "stalled", "offline", "never"]
-    .filter((s) => counts[s]).map((s) => `<span class="dot s-${s}"></span>${counts[s]} ${LABEL[s].toLowerCase()}`).join(" &nbsp; ")
-    || "No bases configured";
-  const l = d.login;
-  const down = l.last_error && (!l.last_ok || l.last_error.ts > l.last_ok);
-  $("login").innerHTML = !l.django ? `Django login off — ${l.static_users} local user(s)`
-    : `<span class="dot ${down ? "s-offline" : "s-online"}"></span>` +
-      (down ? `Terestria login failing: ${esc(l.last_error.error)}` : "Login with Terestria accounts");
-  $("updated").textContent = "Updated " + new Date(d.now * 1000).toLocaleTimeString();
-
-  const order = { offline: 0, stalled: 1, warning: 2, never: 3, online: 4 };
-  const bases = [...d.bases].sort((a, b) => order[shown(a)] - order[shown(b)] || a.mountpoint.localeCompare(b.mountpoint));
-  document.querySelectorAll("#bases details[open]").forEach((el) => openDetails.add(el.dataset.key));
-  $("bases").innerHTML = bases.map(baseCard).join("");
-  document.querySelectorAll("#bases details").forEach((el) => {
-    if (openDetails.has(el.dataset.key)) el.open = true;
-    el.addEventListener("toggle", () => {
-      if (el.open) {
-        openDetails.add(el.dataset.key);
-        if (el.dataset.mount) loadRaw(el.dataset.mount);
-      } else {
-        openDetails.delete(el.dataset.key);
-      }
-    });
-  });
-  updateMap(d.bases);
-
-  $("rover-count").textContent = "(" + d.rovers.length + ")";
-  $("rovers").innerHTML = d.rovers.map((r) =>
-    `<tr><td>${esc(r.username)}</td><td>${esc(r.mountpoint)}</td><td>${ago(r.connected_s)}</td><td>${bytes(r.bytes)}</td>` +
-    `<td>${r.distance_km != null ? r.distance_km.toFixed(1) + " km" : "—"}</td><td>${esc(r.ip)}</td></tr>`).join("")
-    || `<tr><td colspan="6" class="muted">No rovers connected.</td></tr>`;
-  const sel = $("filter"), cur = sel.value;
-  sel.innerHTML = `<option value="">All bases</option>` + d.bases.map((b) => `<option>${esc(b.mountpoint)}</option>`).join("");
-  sel.value = cur;
-  renderEvents();
+  document.title = $("title").textContent = d.caster + " – RTK bases";
+  $("n-online").textContent = `${d.bases.filter((b) => b.status === "online").length} of ${d.bases.length}`;
+  $("n-attention").textContent = d.bases.filter((b) => !["online", "never"].includes(shown(b))).length;
+  $("n-rovers").textContent = d.rovers.length;
   const s = d.storage;
-  $("storage").textContent = s.database
-    ? `History kept ${s.history_retention_days ? s.history_retention_days + " days" : "forever"}. ` +
-      (!s.record_raw ? "Raw recording is off."
-        : s.s3 ? `Raw RTCM on this server: ${bytes(s.raw_bytes)} (kept ${s.s3.local_retention_days || "∞"} days). ` +
-          `Archive s3://${s.s3.bucket}: ${bytes(s.s3.bytes)}, last upload ${time(s.s3.last_ok)}, ${s.s3.pending} file(s) waiting.`
-        : `Raw RTCM recorded: ${bytes(s.raw_bytes)}, kept ${s.raw_retention_days ? s.raw_retention_days + " days" : "forever"}.`)
-    : "";
+  $("n-stored").textContent = bytes((s.raw_bytes || 0) + ((s.s3 && s.s3.bytes) || 0));
+
+  const l = d.login, down = l.last_error && (!l.last_ok || l.last_error.ts > l.last_ok);
+  $("login").innerHTML = !l.django ? `<span class="dot s-never"></span>Terestria login is off, ${l.static_users} local account(s)`
+    : `<span class="dot s-${down ? "offline" : "online"}"></span>` + (down ? `Terestria login is failing: ${esc(l.last_error.error)}` : "Rovers log in with Terestria accounts");
+
+  renderCards(d);
+  updateMap(d.bases);
+  $("rovers").innerHTML = d.rovers.map((r) =>
+    `<tr><td>${esc(r.username)}</td><td>${r.mountpoint === d.nearest_mountpoint ? '<span class="muted">Waiting for its position or a base</span>' : esc(r.mountpoint) + (r.nearest ? ' <span class="small muted">nearest</span>' : "")}</td>` +
+    `<td class="num">${ago(r.connected_s)}</td><td class="num">${bytes(r.bytes)}</td>` +
+    `<td class="num">${r.distance_km != null ? r.distance_km.toFixed(1) + " km" : "—"}</td><td class="num">${esc(r.ip)}</td></tr>`).join("") || empty(6, "No rovers connected.");
+  fillBases($("filter"), `<option value="">All bases</option>`, d);
+  fillBases($("day-base"), "", d);
+  renderEvents();
+  renderSettings(d);
+
+  $("updated").textContent = `Updated ${new Date(d.now * 1000).toLocaleTimeString()}, refreshes every 5 seconds.`;
+  $("storage").textContent = !s.database ? "" : `History is kept ${s.history_retention_days ? s.history_retention_days + " days" : "forever"}. ` +
+    (!s.record_raw ? "Base data is not recorded."
+      : s.s3 ? `Base data: ${bytes(s.raw_bytes)} on this server (${s.s3.local_retention_days || "unlimited"} days), ${bytes(s.s3.bytes)} in S3 bucket ${s.s3.bucket}, last upload ${time(s.s3.last_ok)}, ${s.s3.pending} file(s) waiting.`
+      : `Base data is kept ${s.raw_retention_days ? s.raw_retention_days + " days" : "forever"}.`);
   const bad = s.s3 && s.s3.last_error && (!s.s3.last_ok || s.s3.last_error.ts > s.s3.last_ok);
   $("s3err").textContent = bad ? `Upload to S3 is failing: ${s.s3.last_error.error}. Recordings stay on this server and are retried every minute.` : "";
-  $("s3err").style.display = bad ? "block" : "none";
+  $("s3err").hidden = !bad;
 }
 
 async function refreshSessions() {
   try {
-    const r = await fetch(BASE_URL + "api/rover-sessions", { cache: "no-store" });
+    const r = await get("api/rover-sessions");
     if (!r.ok) return;
-    const rows = (await r.json()).slice(0, 50);
-    $("sessions").innerHTML = rows.map((s) =>
-      `<tr><td>${esc(s.username)}</td><td>${esc(s.mountpoint)}</td><td>${time(s.start)}</td><td>${ago(s.end - s.start)}</td>` +
-      `<td>${bytes(s.bytes)}</td><td>${s.distance_km != null ? s.distance_km.toFixed(1) + " km" : "—"}</td><td>${esc(s.ip)}</td></tr>`).join("")
-      || `<tr><td colspan="7" class="muted">No finished sessions yet.</td></tr>`;
-  } catch (e) { /* the status error banner covers connection problems */ }
+    $("sessions").innerHTML = (await r.json()).slice(0, 50).map((s) =>
+      `<tr><td>${esc(s.username)}</td><td>${esc(s.mountpoint)}</td><td class="num">${time(s.start)}</td><td class="num">${ago(s.end - s.start)}</td>` +
+      `<td class="num">${bytes(s.bytes)}</td><td class="num">${s.distance_km != null ? s.distance_km.toFixed(1) + " km" : "—"}</td><td class="num">${esc(s.ip)}</td></tr>`).join("")
+      || empty(7, "No finished sessions yet.");
+  } catch (e) { /* the status notice covers connection problems */ }
 }
 
 async function refresh() {
   try {
-    const r = await fetch(BASE_URL + "api/status", { cache: "no-store", credentials: "same-origin" });
+    const r = await get("api/status");
     if (!r.ok) throw new Error("HTTP " + r.status);
     render(await r.json());
-    $("err").style.display = "none";
+    $("err").hidden = true;
   } catch (e) {
-    $("err").textContent = "Cannot load status: " + e.message;
-    $("err").style.display = "block";
+    $("err").textContent = `Cannot load the status (${e.message}). What you see may be out of date.`;
+    $("err").hidden = false;
   }
 }
 
 $("filter").addEventListener("change", renderEvents);
 initMap();
-refresh();
-refreshSessions();
+quickRange(60, document.querySelector('#quick [data-min="60"]'));
+openTab(location.hash.slice(1));
+refresh().then(loadDays);
 setInterval(refresh, 5000);
-setInterval(refreshSessions, 30000);
+setInterval(() => { if (!$("tab-rovers").hidden) refreshSessions(); }, 15000);
 </script>
 </body>
 </html>

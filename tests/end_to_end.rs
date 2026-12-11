@@ -153,7 +153,7 @@ fn ntrip1_base_to_rtklib_rover() {
     let d = status["rovers"][0]["distance_km"].as_f64().unwrap();
     assert!((d - 11.1).abs() < 0.5, "rover ~0.1° south of the base, got {d} km");
     let page = http_get(c.web, "/", Some("admin:admin-pw"));
-    assert!(page.contains("RTK Base Status"));
+    assert!(page.contains("RTK Base Status") && page.contains("Download a time range"));
 
     // Base leaves → rover is disconnected and the base shows offline.
     drop(base);

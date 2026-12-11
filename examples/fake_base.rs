@@ -4,57 +4,22 @@
 //!
 //! Pushes with NTRIP 1 `SOURCE`: a 1005 position every 10 s and MSM7 headers
 //! for GPS, GLONASS, Galileo and BeiDou every second. The observations are
-//! empty (not usable for RTK); this only exercises the caster and status page.
+//! empty but carry the real time (not usable for RTK); this only exercises the caster and status page.
 //! Set FAKE_BASE_STOP_AFTER=<seconds> to stop sending (but stay connected).
 
-use ntrip_caster::{geo, rtcm};
+use ntrip_caster::{geo, rtcm::testing};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-struct Bits(Vec<u8>, usize);
-
-impl Bits {
-    fn put(&mut self, v: u64, len: usize) {
-        for k in (0..len).rev() {
-            if self.1.is_multiple_of(8) {
-                self.0.push(0);
-            }
-            let last = self.0.len() - 1;
-            self.0[last] |= (((v >> k) & 1) as u8) << (7 - self.1 % 8);
-            self.1 += 1;
-        }
+/// The epoch field of an MSM message measured at `unix`.
+fn epoch(msg_type: u16, unix: i64) -> u64 {
+    let gps = unix + 18 - 315_964_800;
+    match msg_type {
+        1087 => ((((unix + 10_800) / 86_400 + 4).rem_euclid(7) as u64) << 27) | ((unix + 10_800).rem_euclid(86_400) * 1000) as u64,
+        1127 => ((gps - 14).rem_euclid(604_800) * 1000) as u64,
+        _ => (gps.rem_euclid(604_800) * 1000) as u64,
     }
-    fn put_signed(&mut self, v: i64, len: usize) {
-        self.put(v as u64 & ((1u64 << len) - 1), len);
-    }
-}
-
-fn msg_1005(ecef: [f64; 3]) -> Vec<u8> {
-    let mut b = Bits(Vec::new(), 0);
-    b.put(1005, 12);
-    b.put(1, 12);
-    b.put(0, 6);
-    b.put(0b1110, 4);
-    b.put_signed((ecef[0] * 1e4).round() as i64, 38);
-    b.put(0, 2);
-    b.put_signed((ecef[1] * 1e4).round() as i64, 38);
-    b.put(0, 2);
-    b.put_signed((ecef[2] * 1e4).round() as i64, 38);
-    rtcm::frame(&b.0)
-}
-
-fn msm(msg_type: u16, sats: u32) -> Vec<u8> {
-    let mut b = Bits(Vec::new(), 0);
-    b.put(msg_type as u64, 12);
-    b.put(1, 12);
-    b.put(0, 30 + 1 + 3 + 7 + 2 + 2 + 1 + 3);
-    b.put(u64::MAX << (64 - sats), 64);
-    b.put(1 << 31, 32);
-    for _ in 0..(sats as usize * 4) {
-        b.put(0, 8);
-    }
-    rtcm::frame(&b.0)
 }
 
 fn main() {
@@ -82,12 +47,13 @@ fn main() {
             std::thread::sleep(Duration::from_secs(1));
             continue;
         }
+        let now = ntrip_caster::state::unix_now() as i64;
         let mut out = Vec::new();
         if second % 10 == 0 {
-            out.extend(msg_1005(ecef));
+            out.extend(testing::msg_1005(1, ecef));
         }
         for (t, n) in [(1077, 9), (1087, 6), (1097, 7), (1127, 10)] {
-            out.extend(msm(t, n));
+            out.extend(testing::msm_at(t, n, epoch(t, now)));
         }
         if s.write_all(&out).is_err() {
             eprintln!("caster closed the connection");
