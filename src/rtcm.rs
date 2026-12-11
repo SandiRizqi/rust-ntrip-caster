@@ -175,9 +175,9 @@ pub fn msm_satellites(f: &Frame) -> Option<(u32, bool)> {
     Some((mask.count_ones(), multiple))
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub mod testing {
-    //! Builders for frames used in tests.
+    //! Builders for frames used in tests and by `examples/fake_base.rs`.
 
     pub struct BitWriter {
         pub bytes: Vec<u8>,
@@ -227,9 +227,16 @@ pub mod testing {
 
     /// MSM header with `sats` satellites, padded with some zero bytes.
     pub fn msm(msg_type: u16, sats: u32) -> Vec<u8> {
+        msm_at(msg_type, sats, 0)
+    }
+
+    /// The same with the raw 30-bit epoch field set.
+    pub fn msm_at(msg_type: u16, sats: u32, epoch: u64) -> Vec<u8> {
         let mut w = BitWriter::new();
         w.put(msg_type as u64, 12);
-        w.put(0, 12 + 30 + 1 + 3 + 7 + 2 + 2 + 1 + 3);
+        w.put(0, 12);
+        w.put(epoch, 30);
+        w.put(0, 1 + 3 + 7 + 2 + 2 + 1 + 3);
         let mask = if sats == 0 { 0 } else { u64::MAX << (64 - sats) };
         w.put(mask, 64);
         w.put(1 << 31, 32); // signal mask, one signal

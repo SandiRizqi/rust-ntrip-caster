@@ -45,7 +45,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async {
         let r = ntrip_caster::start(config).await.map_err(|e| format!("cannot start: {e}"))?;
-        eprintln!("NTRIP on {}, status page on {}", r.ntrip_addr, r.web_addr);
+        eprintln!("NTRIP on {:?}, status page on {}", r.ntrip_addrs, r.web_addr);
         tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
         r.hub.event("", "caster_stopped", "");
         Ok(())

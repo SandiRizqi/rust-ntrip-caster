@@ -155,13 +155,16 @@ pub fn parse_gga(line: &str) -> Option<(f64, f64)> {
 }
 
 fn nmea_degrees(v: &str, deg_digits: usize) -> Option<f64> {
-    if v.len() < deg_digits + 2 {
+    if v.len() < deg_digits + 2 || !v.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
     }
     let d: f64 = v[..deg_digits].parse().ok()?;
     let m: f64 = v[deg_digits..].parse().ok()?;
-    Some(d + m / 60.0)
+    Some(d + m / 60.0).filter(|v| *v <= 180.0)
 }
+
+/// Mountpoint that serves the base nearest to the rover; the name InaCORS uses.
+pub const NEAREST: &str = "Nearest-rtcm3";
 
 pub struct StrEntry<'a> {
     pub mountpoint: &'a str,
@@ -173,6 +176,8 @@ pub struct StrEntry<'a> {
     pub lat: f64,
     pub lon: f64,
     pub bitrate: u64,
+    /// The caster needs the rover's position (GGA).
+    pub nmea: bool,
 }
 
 fn field(s: &str) -> String {
@@ -182,7 +187,7 @@ fn field(s: &str) -> String {
 /// One `STR;` line: single base (solution 0), no NMEA needed, Basic auth.
 pub fn str_line(e: &StrEntry) -> String {
     format!(
-        "STR;{};{};RTCM 3.2;{};2;{};{};{};{:.2};{:.2};0;0;rust-ntrip-caster;none;B;N;{};\r\n",
+        "STR;{};{};RTCM 3.2;{};2;{};{};{};{:.2};{:.2};{};0;rust-ntrip-caster;none;B;N;{};\r\n",
         field(e.mountpoint),
         field(if e.name.is_empty() { e.mountpoint } else { e.name }),
         field(&e.format_details),
@@ -191,6 +196,7 @@ pub fn str_line(e: &StrEntry) -> String {
         field(e.country),
         e.lat,
         e.lon,
+        e.nmea as u8,
         e.bitrate
     )
 }
@@ -340,6 +346,7 @@ mod tests {
             lat: -0.50123,
             lon: 117.1,
             bitrate: 9600,
+            nmea: false,
         });
         let f: Vec<&str> = line.trim_end().split(';').collect();
         assert_eq!(f[0], "STR");

@@ -4,13 +4,14 @@
 # (type the password, press Enter; paste the output here).
 
 [server]
-ntrip_listen = "0.0.0.0:2101"        # bases and Terestria connect here
+ntrip_listen = ["0.0.0.0:2101", "0.0.0.0:2001"]   # 2101: bases; 2001: the InaCORS port, so Terestria only changes the host
 web_listen = "127.0.0.1:8080"         # status page; opened to the internet through Caddy (HTTPS)
 data_dir = "/var/lib/ntrip-caster"    # caster.db (SQLite), raw/ (RTCM files)
 caster_name = "Company RTK"
 stale_after_secs = 10                 # connected but silent this long -> "No data"
 idle_timeout_secs = 60                # silent this long -> base connection closed
 position_warn_m = 0.5                 # warn when a base reports a position this far from the one below
+nearest_hold_secs = 30                # Nearest-rtcm3: wait this long for a lost base before using the next nearest
 
 [storage]                             # everything is kept in data_dir
 record_raw = true                     # record each base's RTCM per hour for post-processing (PPK)

@@ -40,7 +40,7 @@ fn start_with(dir: &std::path::Path, adjust: impl FnOnce(&mut Config)) -> Caster
     adjust(&mut config);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let running = rt.block_on(ntrip_caster::start(config)).unwrap();
-    Caster { ntrip: running.ntrip_addr, web: running.web_addr, running, _rt: rt }
+    Caster { ntrip: running.ntrip_addrs[0], web: running.web_addr, running, _rt: rt }
 }
 
 fn connect(addr: SocketAddr) -> TcpStream {
@@ -542,4 +542,98 @@ fn rovers_log_in_with_their_terestria_account() {
     assert!(http_get(c.web, "/", Some("siti:p@ss:word")).starts_with("HTTP/1.1 401"));
     assert!(!dir.join("users-cache.json").exists());
     assert!(!st.to_string().contains("p@ss"));
+}
+
+fn gga(lat: f64, lon: f64) -> String {
+    let dm = |v: f64, w: usize| format!("{:0w$}{:07.4}", v.abs() as u32, v.abs().fract() * 60.0);
+    let body = format!(
+        "GPGGA,010203.00,{},{},{},{},1,08,1.0,50.0,M,0.0,M,,",
+        dm(lat, 2), if lat < 0.0 { "S" } else { "N" }, dm(lon, 3), if lon < 0.0 { "W" } else { "E" }
+    );
+    format!("${body}*{:02X}\r\n", body.bytes().fold(0u8, |a, b| a ^ b))
+}
+
+/// A base that sends its position and one observation every 100 ms until dropped.
+struct Base(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Base {
+    fn start(addr: SocketAddr, mount: &str, password: &str, station: u16, lat: f64, lon: f64) -> Base {
+        let mut s = connect(addr);
+        write!(s, "SOURCE {password} /{mount}\r\n\r\n").unwrap();
+        assert!(read_until(&mut s, |b| contains(b, b"\r\n\r\n")).starts_with(b"ICY 200 OK"));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        std::thread::spawn(move || {
+            // The position only once, like a base that sends it every 30 s.
+            let _ = s.write_all(&rtcm::testing::msg_1005(station, ntrip_caster::geo::to_ecef(lat, lon, 50.0)));
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = s.write_all(&rtcm::testing::msm(1077, station as u32));
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        Base(stop)
+    }
+}
+
+impl Drop for Base {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn nearest_mountpoint_follows_the_rover_and_survives_a_lost_base() {
+    let dir = std::env::temp_dir().join(format!("ntrip-e2e-nearest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let c = start_with(&dir, |cfg| cfg.server.nearest_hold_secs = 1);
+
+    // Listed even while no base is online, in the form Terestria recognises.
+    let mut s = connect(c.ntrip);
+    s.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    let table = String::from_utf8_lossy(&read_until(&mut s, |b| contains(b, b"ENDSOURCETABLE"))).into_owned();
+    let line = table.lines().find(|l| l.starts_with("STR;Nearest-rtcm3;")).unwrap();
+    let f: Vec<&str> = line.split(';').collect();
+    assert!(f[3].starts_with("RTCM 3") && f[11] == "1" && f[12] == "0", "{line}");
+
+    assert_eq!(rover_status(c.ntrip, "Nearest-rtcm3", "andi:bad"), "HTTP/1.0 401 Unauthorized");
+    assert_eq!(rover_status(c.ntrip, "KBN01", "andi:bad"), "HTTP/1.0 401 Unauthorized", "also while the base is offline");
+    assert!(rover_status(c.ntrip, "KBN01", "andi:rover-pw").starts_with("SOURCETABLE"));
+
+    // Accepted before any base is online; nothing is sent until the GGA.
+    let mut rover = connect(c.ntrip);
+    write!(rover, "GET /Nearest-rtcm3 HTTP/1.0\r\nAuthorization: Basic {}\r\n\r\n", b64("andi:rover-pw")).unwrap();
+    assert_eq!(read_until(&mut rover, |b| contains(b, b"\r\n\r\n")), b"ICY 200 OK\r\n\r\n");
+    let far = Base::start(c.ntrip, "KBN02", "base2", 2, -1.5, 113.9);
+    let near = Base::start(c.ntrip, "KBN01", "base1", 1, -0.5, 117.1);
+    let online = |m: &str| {
+        let s = status(&c);
+        s["bases"].as_array().unwrap().iter().any(|b| b["mountpoint"] == m && b["status"] == "online" && b["position"].is_object())
+    };
+    wait_for(|| (online("KBN01") && online("KBN02")).then_some(()));
+    rover.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+    assert!(read_until(&mut rover, |b| !b.is_empty()).is_empty(), "no position yet, so no base");
+    rover.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    rover.write_all(gga(-0.6, 117.0).as_bytes()).unwrap();
+    let mut scanner = rtcm::Scanner::default();
+    let mut frames = scanner.push(&read_until(&mut rover, |b| b.len() > 200));
+    assert_eq!(frames[0].msg_type, 1005, "the station position comes before any observation");
+    let at = |f: &rtcm::Frame| rtcm::station_position(f).map(|p| p.station_id);
+    assert_eq!(at(&frames[0]), Some(1));
+    assert!(frames.len() > 2 && frames[1..].iter().all(|f| f.msg_type == 1077));
+    let s = status(&c);
+    assert_eq!((&s["rovers"][0]["mountpoint"], &s["rovers"][0]["nearest"]), (&"KBN01".into(), &true.into()));
+
+    // Its base goes away: the same connection carries on with the other one.
+    drop(near);
+    frames.clear();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && !frames.iter().any(|f| at(f) == Some(2)) {
+        frames.extend(scanner.push(&read_until(&mut rover, |b| !b.is_empty())));
+    }
+    let i = frames.iter().position(|f| at(f) == Some(2)).expect("moved to the other base");
+    let sats = |f: &rtcm::Frame| rtcm::msm_satellites(f).map(|(n, _)| n);
+    assert!(frames[..i].iter().all(|f| sats(f) != Some(2)), "no observation of the new base before its position");
+    assert_eq!(status(&c)["rovers"][0]["mountpoint"], "KBN02");
+    drop(far);
 }

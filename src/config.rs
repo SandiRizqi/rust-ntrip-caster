@@ -25,8 +25,9 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Server {
-    #[serde(default = "default_ntrip_listen")]
-    pub ntrip_listen: String,
+    /// One address or a list.
+    #[serde(default = "default_ntrip_listen", deserialize_with = "one_or_many")]
+    pub ntrip_listen: Vec<String>,
     #[serde(default = "default_web_listen")]
     pub web_listen: String,
     pub data_dir: PathBuf,
@@ -42,6 +43,10 @@ pub struct Server {
     /// from its registered position.
     #[serde(default = "default_position_warn")]
     pub position_warn_m: f64,
+    /// How long a rover on `Nearest-rtcm3` waits for its base to come back
+    /// before it is moved to the next nearest one.
+    #[serde(default = "default_nearest_hold")]
+    pub nearest_hold_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -155,8 +160,24 @@ pub struct Rover {
     pub password: String,
 }
 
-fn default_ntrip_listen() -> String {
-    "0.0.0.0:2101".into()
+/// 2101 is the usual NTRIP port, 2001 the one InaCORS (and so Terestria) uses.
+fn default_ntrip_listen() -> Vec<String> {
+    vec!["0.0.0.0:2101".into(), "0.0.0.0:2001".into()]
+}
+fn default_nearest_hold() -> u64 {
+    30
+}
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
 }
 fn default_web_listen() -> String {
     "127.0.0.1:8080".into()
@@ -191,6 +212,9 @@ impl Config {
 
     fn validate(&self) -> Result<(), String> {
         check_hash("admin.password", &self.admin.password)?;
+        if self.server.ntrip_listen.is_empty() {
+            return Err("server.ntrip_listen needs at least one address".into());
+        }
         let mut seen = HashSet::new();
         for b in &self.bases {
             if b.mountpoint.is_empty()
@@ -198,6 +222,9 @@ impl Config {
                 || !b.mountpoint.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
             {
                 return Err(format!("base mountpoint {:?}: use letters, digits, '_' or '-'", b.mountpoint));
+            }
+            if b.mountpoint.eq_ignore_ascii_case(crate::ntrip::NEAREST) {
+                return Err(format!("base mountpoint {:?} is reserved for the nearest-base service", b.mountpoint));
             }
             if !seen.insert(b.mountpoint.to_ascii_lowercase()) {
                 return Err(format!("base mountpoint {:?} is listed twice", b.mountpoint));
@@ -340,7 +367,8 @@ mod tests {
             "[[base]]\nmountpoint = \"KBN01\"\nlat = -0.5\nlon = 117.1\npassword = \"{h}\"\n"
         )))
         .unwrap();
-        assert_eq!(c.server.ntrip_listen, "0.0.0.0:2101");
+        assert_eq!(c.server.ntrip_listen, ["0.0.0.0:2101", "0.0.0.0:2001"]);
+        assert_eq!(c.server.nearest_hold_secs, 30);
         assert_eq!(c.server.web_listen, "127.0.0.1:8080");
         assert_eq!(c.bases[0].country, "IDN");
         assert!(c.base("KBN01").is_some());
@@ -405,6 +433,8 @@ endpoint = \"http://169.254.169.254:8080\"
         assert!(Config::parse(&sample(&dup)).unwrap_err().contains("twice"));
         let bad = format!("[[base]]\nmountpoint = \"A B\"\nlat = 0\nlon = 0\npassword = \"{h}\"\n");
         assert!(Config::parse(&sample(&bad)).is_err());
+        let reserved = format!("[[base]]\nmountpoint = \"nearest-RTCM3\"\nlat = 0\nlon = 0\npassword = \"{h}\"\n");
+        assert!(Config::parse(&sample(&reserved)).unwrap_err().contains("reserved"));
         let plain = "[[base]]\nmountpoint = \"A\"\nlat = 0\nlon = 0\npassword = \"hunter2\"\n";
         assert!(Config::parse(&sample(plain)).unwrap_err().contains("hash-password"));
     }

@@ -22,6 +22,8 @@ const EVENT_CAP: usize = 1000;
 const UPTIME_MINUTES: usize = 24 * 60;
 const MIN_SATELLITES: u32 = 10;
 const POSITION_MSG_MAX_AGE: f64 = 60.0;
+const SWITCH_MIN_GAIN_KM: f64 = 5.0;
+const SWITCH_MIN_GAIN_RATIO: f64 = 0.2;
 const AUTH_WINDOW: Duration = Duration::from_secs(300);
 const AUTH_MAX_FAILURES: u32 = 10;
 
@@ -49,6 +51,8 @@ struct MsgStat {
 pub struct BaseRuntime {
     sender: Option<broadcast::Sender<Chunk>>,
     conn_id: u64,
+    /// Last 1005/1006 of this connection, as a full frame.
+    station_frame: Option<Vec<u8>>,
     connected_at: Option<(Instant, f64)>,
     remote: Option<SocketAddr>,
     last_data: Option<Instant>,
@@ -75,10 +79,17 @@ impl BaseRuntime {
     pub fn is_connected(&self) -> bool {
         self.sender.is_some()
     }
+
+    /// Connected, and this connection is sending data.
+    fn is_usable(&self) -> bool {
+        self.is_connected() && !self.stalled && self.last_data >= self.connected_at.map(|c| c.0)
+    }
 }
 
 pub struct RoverSession {
     pub username: String,
+    /// Asked for [crate::ntrip::NEAREST]; `mountpoint` is then the base serving it.
+    pub nearest: bool,
     pub mountpoint: String,
     pub ip: IpAddr,
     pub since: (Instant, f64),
@@ -236,6 +247,7 @@ impl Hub {
             replaced = b.sender.is_some();
             b.sender = Some(tx.clone());
             b.conn_id = id;
+            b.station_frame = None;
             b.ever_connected = true;
             b.connected_at = Some((Instant::now(), unix_now()));
             b.remote = Some(remote);
@@ -322,6 +334,7 @@ impl Hub {
                 }
                 if let Some(p) = rtcm::station_position(f) {
                     b.position = Some((p, unix_now()));
+                    b.station_frame = Some(rtcm::frame(&f.payload));
                     if let Some(cfg) = self.config.base(mountpoint) {
                         let (h, _) = offset(cfg, &p);
                         let warn = h > self.config.server.position_warn_m;
@@ -353,6 +366,35 @@ impl Hub {
     pub fn subscribe(&self, mountpoint: &str) -> Option<broadcast::Receiver<Chunk>> {
         let bases = self.bases.lock().unwrap();
         bases.get(mountpoint)?.sender.as_ref().map(|s| s.subscribe())
+    }
+
+    /// The station position message to send a rover before anything else.
+    pub fn station_frame(&self, mountpoint: &str) -> Option<Vec<u8>> {
+        self.bases.lock().unwrap().get(mountpoint)?.station_frame.clone()
+    }
+
+    pub fn is_usable(&self, mountpoint: &str) -> bool {
+        self.bases.lock().unwrap().get(mountpoint).is_some_and(|b| b.is_usable())
+    }
+
+    /// The base to serve at `(lat, lon)`. `current` is kept while it works,
+    /// unless another one is closer by 5 km and 20 % (Terestria's own rule):
+    /// changing base costs the rover its fix.
+    pub fn nearest_base(&self, (lat, lon): (f64, f64), current: Option<&str>) -> Option<String> {
+        let bases = self.bases.lock().unwrap();
+        let usable: Vec<(&str, f64)> = self
+            .config
+            .bases
+            .iter()
+            .filter(|c| bases.get(&c.mountpoint).is_some_and(|b| b.is_usable()))
+            .map(|c| (c.mountpoint.as_str(), geo::distance_km(lat, lon, c.lat, c.lon)))
+            .collect();
+        let best = usable.iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let keep = current.and_then(|m| usable.iter().find(|(n, _)| *n == m)).filter(|(_, d)| {
+            let gain = d - best.1;
+            gain < SWITCH_MIN_GAIN_KM || gain < d * SWITCH_MIN_GAIN_RATIO
+        });
+        Some(keep.unwrap_or(best).0.to_string())
     }
 
     /// Called every second: stalled detection, and a per-minute sample when
@@ -436,10 +478,25 @@ impl Hub {
         *self.uptime_stats.lock().unwrap() = stats;
     }
 
-    /// Sourcetable lines for bases that are online and sending data.
+    /// Sourcetable lines: the nearest-base service (always, also while no base
+    /// is online), then the bases that are online and sending data.
     pub fn sourcetable_lines(&self) -> Vec<String> {
         let bases = self.bases.lock().unwrap();
         let mut out = Vec::new();
+        if let Some(first) = self.config.bases.first() {
+            out.push(crate::ntrip::str_line(&crate::ntrip::StrEntry {
+                mountpoint: crate::ntrip::NEAREST,
+                name: crate::ntrip::NEAREST,
+                format_details: String::new(), // depends on the base chosen
+                nav_system: "GPS+GLO+GAL+BDS".into(),
+                network: &self.config.server.caster_name,
+                country: &first.country,
+                lat: first.lat,
+                lon: first.lon,
+                bitrate: 0,
+                nmea: true,
+            }));
+        }
         for cfg in &self.config.bases {
             let Some(b) = bases.get(&cfg.mountpoint) else { continue };
             if !b.is_connected() || b.stalled || b.last_data.is_none() {
@@ -469,6 +526,7 @@ impl Hub {
                 lat: cfg.lat,
                 lon: cfg.lon,
                 bitrate: (b.rate_bps * 8.0).round() as u64,
+                nmea: false,
             }));
         }
         out
@@ -482,6 +540,7 @@ impl Hub {
             id,
             RoverSession {
                 username: username.into(),
+                nearest: mountpoint == crate::ntrip::NEAREST,
                 mountpoint: mountpoint.into(),
                 ip,
                 since: (Instant::now(), unix_now()),
@@ -501,6 +560,17 @@ impl Hub {
     pub fn rover_position(&self, id: u64, pos: (f64, f64)) {
         if let Some(r) = self.rovers.lock().unwrap().get_mut(&id) {
             r.last_fix = Some((pos, Instant::now()));
+        }
+    }
+
+    pub fn rover_fix(&self, id: u64) -> Option<(f64, f64)> {
+        self.rovers.lock().unwrap().get(&id)?.last_fix.map(|(p, _)| p)
+    }
+
+    /// The base a nearest-base rover gets its corrections from now.
+    pub fn rover_served_by(&self, id: u64, mountpoint: &str) {
+        if let Some(r) = self.rovers.lock().unwrap().get_mut(&id) {
+            r.mountpoint = mountpoint.into();
         }
     }
 
@@ -631,6 +701,7 @@ impl Hub {
                 json!({
                     "username": r.username,
                     "mountpoint": r.mountpoint,
+                    "nearest": r.nearest,
                     "ip": r.ip.to_string(),
                     "since": r.since.1,
                     "connected_s": r.since.0.elapsed().as_secs_f64(),
@@ -773,7 +844,7 @@ pub mod tests {
         let hub = Hub::new(test_config(&dir), Loaded::default(), Some(tx));
         let s = hub.status_json();
         assert_eq!(s["bases"][0]["status"], "never");
-        assert!(hub.sourcetable_lines().is_empty());
+        assert_eq!(hub.sourcetable_lines().len(), 1, "only the nearest-base service");
 
         let (id, _tx) = hub.base_connected("KBN01", addr());
         // Registered at (-0.5, 117.1, 50); report a position 2 m east.
@@ -795,7 +866,7 @@ pub mod tests {
         let hz = b["position"]["horizontal_offset_m"].as_f64().unwrap();
         assert!((hz - 2.0).abs() < 0.01, "{hz}");
         assert!(b["issues"].as_array().unwrap().iter().any(|i| i.as_str().unwrap().contains("2.00 m")));
-        let line = &hub.sourcetable_lines()[0];
+        let line = &hub.sourcetable_lines()[1];
         assert!(line.starts_with("STR;KBN01;Kebun Satu;") && line.contains(";GPS;"), "{line}");
 
         hub.base_disconnected("KBN01", id, "closed");
@@ -886,5 +957,28 @@ pub mod tests {
         assert_eq!(hub.status_json()["bases"][0]["status"], "online");
         let kinds: Vec<String> = hub.events().into_iter().map(|e| e.kind).collect();
         assert!(kinds.ends_with(&["base_stalled".into(), "base_resumed".into()]));
+    }
+
+    #[test]
+    fn nearest_base_is_kept_until_another_is_clearly_closer() {
+        // KBN01 at (-0.5, 117.1), KBN02 at (-1.5, 113.9).
+        let hub = Hub::new(test_config(&temp_dir("nearest")), Loaded::default(), None);
+        assert_eq!(hub.nearest_base((-0.6, 117.0), None), None);
+        let mut ids = Vec::new();
+        for m in ["KBN01", "KBN02"] {
+            let (id, _tx) = hub.base_connected(m, addr());
+            assert!(!hub.is_usable(m), "connected, but no data yet");
+            hub.base_data(m, id, 10, &[], 0);
+            ids.push((id, _tx));
+        }
+        assert_eq!(hub.nearest_base((-0.6, 117.0), None).as_deref(), Some("KBN01"));
+        assert_eq!(hub.nearest_base((-1.4, 114.0), None).as_deref(), Some("KBN02"));
+        // Just past the middle the rover stays where it is; near the other base it moves.
+        let middle = (-1.0, 115.49);
+        assert_eq!(hub.nearest_base(middle, None).as_deref(), Some("KBN02"));
+        assert_eq!(hub.nearest_base(middle, Some("KBN01")).as_deref(), Some("KBN01"));
+        assert_eq!(hub.nearest_base((-1.4, 114.0), Some("KBN01")).as_deref(), Some("KBN02"));
+        hub.base_disconnected("KBN02", ids[1].0, "test");
+        assert_eq!(hub.nearest_base((-1.4, 114.0), Some("KBN02")).as_deref(), Some("KBN01"));
     }
 }

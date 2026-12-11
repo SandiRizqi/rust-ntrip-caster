@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 pub struct Running {
     pub hub: Arc<state::Hub>,
     pub db: db::Db,
-    pub ntrip_addr: SocketAddr,
+    pub ntrip_addrs: Vec<SocketAddr>,
     pub web_addr: SocketAddr,
 }
 
@@ -102,14 +102,20 @@ pub async fn start(config: config::Config) -> std::io::Result<Running> {
         states: db.base_states().await.map_err(io_err)?,
     };
 
-    let ntrip = TcpListener::bind(&config.server.ntrip_listen).await?;
+    let mut ntrip = Vec::new();
+    for addr in &config.server.ntrip_listen {
+        ntrip.push(TcpListener::bind(addr).await.map_err(|e| io_err(format!("{addr}: {e}")))?);
+    }
     let web = TcpListener::bind(&config.server.web_listen).await?;
-    let (ntrip_addr, web_addr) = (ntrip.local_addr()?, web.local_addr()?);
+    let ntrip_addrs = ntrip.iter().map(|l| l.local_addr()).collect::<Result<Vec<_>, _>>()?;
+    let web_addr = web.local_addr()?;
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(db.clone().writer(rx));
     let hub = state::Hub::new(config, loaded, Some(tx));
-    tokio::spawn(caster::serve(hub.clone(), ntrip));
+    for listener in ntrip {
+        tokio::spawn(caster::serve(hub.clone(), listener));
+    }
     tokio::spawn(web::serve(hub.clone(), db.clone(), web));
     tokio::spawn(s3::run(hub.clone(), db.clone()));
 
@@ -134,5 +140,5 @@ pub async fn start(config: config::Config) -> std::io::Result<Running> {
             n += 1;
         }
     });
-    Ok(Running { hub, db, ntrip_addr, web_addr })
+    Ok(Running { hub, db, ntrip_addrs, web_addr })
 }
