@@ -462,7 +462,7 @@ function renderSettings(d) {
   $("conn-base").innerHTML = host + port(2101) + `
     <dt>Mountpoint</dt><dd>${d.bases.map((b) => `<code>${esc(b.mountpoint)}</code>`).join(" ") || "Add the base to the caster configuration first"}</dd>
     <dt>Password</dt><dd>The one set for that base in the caster configuration</dd>
-    <dt>RTCM messages</dt><dd>1006 every 10 s, MSM5 or MSM7 for all constellations every 1 s, and satellite orbits (1019, 1020, 1042, 1046) if the receiver can send them</dd>`;
+    <dt>RTCM messages</dt><dd>1006 every 10 s, MSM4 or MSM7 for all constellations every 1 s, and satellite orbits (1019, 1020, 1042, 1046) if the receiver can send them</dd>`;
 }
 
 function render(d) {

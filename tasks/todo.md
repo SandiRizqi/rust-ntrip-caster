@@ -4,4 +4,4 @@
 - [x] C2: `Nearest-rtcm3`, posisi base lebih dulu, port 2001
 - [x] C3: Data base per rentang waktu
 - [x] C4: Halaman status
-- [ ] C5: Uji dengan kode Terestria asli, README, deploy
+- [x] C5: Uji dengan kode Terestria asli, README, deploy

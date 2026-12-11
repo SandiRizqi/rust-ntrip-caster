@@ -3,10 +3,12 @@
 Caster NTRIP kecil untuk base RTK kebun, dengan halaman status. Satu binary Rust.
 
 - **Base** (Emlid atau receiver lain) mengirim koreksi RTCM 3 ke caster lewat NTRIP 1 (`SOURCE`) atau NTRIP 2 (`POST`).
-- **Rover** (Terestria Phone RTK, Emlid rover, dll.) mengambil koreksi lewat NTRIP 1/2 dengan akun dari Django.
+- **Rover** (Terestria Phone RTK, Emlid rover, dll.) mengambil koreksi lewat NTRIP 1/2.
+  Terestria cukup **mengganti host InaCORS** dengan host caster ini dan memakai akun Terestria.
+- **Data base** untuk post-processing bisa diambil per **rentang waktu** (dari–sampai), tidak per jam.
 - **Halaman status** (`https://rtk.domain-anda/`): peta base (warna sesuai status, jangkauan 10 km),
   status tiap base, satelit, posisi yang dikirim base vs posisi terdaftar, uptime 24 jam / 7 hari / 30 hari,
-  rover yang tersambung, riwayat sesi rover, riwayat gangguan.
+  rover yang tersambung, riwayat sesi rover, riwayat gangguan. **Hanya admin** yang bisa masuk.
 - **Penyimpanan**: riwayat di SQLite (`caster.db`), tetap ada setelah restart; aliran RTCM tiap base
   direkam per jam untuk **post-processing** dan bisa diunduh dari halaman status.
 
@@ -42,6 +44,7 @@ menguji caster dan halaman status, bukan untuk RTK.
 |---|---|---|
 | 22/tcp | IP kantor Anda saja | SSH |
 | 2101/tcp | 0.0.0.0/0 | NTRIP (base dan rover memakai jaringan seluler, IP-nya berubah-ubah) |
+| 2001/tcp | 0.0.0.0/0 | NTRIP untuk Terestria (port yang sama dengan InaCORS) |
 | 80/tcp, 443/tcp | 0.0.0.0/0 | Halaman status lewat Caddy (HTTPS otomatis) |
 
 Port 8080 **jangan** dibuka; halaman status hanya bisa diakses lewat Caddy.
@@ -69,7 +72,6 @@ Script yang sama dipakai untuk update.
 ```bash
 ntrip-caster hash-password          # ketik password, Enter → salin hasilnya
 sudo nano /etc/ntrip-caster/config.toml
-sudo nano /etc/ntrip-caster/env     # NTRIP_DJANGO_KEY=<kunci dari backend>
 sudo ntrip-caster check-config --config /etc/ntrip-caster/config.toml
 sudo systemctl restart ntrip-caster
 journalctl -u ntrip-caster -f       # log
@@ -101,8 +103,22 @@ Caster merekam aliran RTCM tiap base apa adanya, satu file per jam (UTC):
 /var/lib/ntrip-caster/raw/KBN01/2026-12-09/KBN01_20261209_1300.rtcm3
 ```
 
-Di halaman status, buka kartu base → **Raw data for post-processing** → klik tanggal untuk
-mengunduh satu hari (semua jam digabung). Satu jam: `https://rtk.domain-anda/raw/KBN01/2026-12-09/13.rtcm3`.
+Penyimpanannya per jam, tetapi pengambilannya **per rentang waktu**. Di halaman status buka
+**Base data**, isi *From* dan *To*, lalu **Download**. Hasilnya satu file yang dipotong tepat pada
+rentang itu, walaupun melewati pergantian jam atau hari (maksimal 24 jam). Rekaman yang sedang berjalan ikut.
+Di bawahnya ada unduhan satu hari penuh.
+
+Aplikasi dan skrip memakai akun Terestria (lewat HTTPS), dengan waktu UTC:
+
+```bash
+# base yang punya data pada rentang itu (koordinat + potongan waktu yang terekam, detik unix)
+curl -u <user> "https://rtk.domain-anda/rover/bases?from=2026-12-11T04:50:00Z&to=2026-12-11T05:05:00Z"
+# datanya
+curl -u <user> -OJ "https://rtk.domain-anda/rover/raw/KBN01.rtcm3?from=2026-12-11T04:50:00Z&to=2026-12-11T05:05:00Z"
+```
+
+Awal file berisi posisi base dan orbit satelit terakhir sebelum rentang, supaya potongan pendek pun
+bisa langsung diolah. Akun Terestria hanya bisa membaca data base, tidak bisa membuka halaman status.
 
 Ubah ke RINEX dengan **Emlid Studio** (Convert → RTCM3) atau RTKLIB `convbin`:
 
@@ -144,7 +160,7 @@ butuh locking, keduanya tidak cocok dengan S3.
    Tidak ada access key yang disimpan di server.
 
 4. Aktifkan `[s3]` di `/etc/ntrip-caster/config.toml`, lalu `sudo systemctl restart ntrip-caster`.
-   Dalam beberapa menit halaman status menampilkan "Archive s3://…" dengan waktu upload terakhir.
+   Dalam beberapa menit halaman status menampilkan bucket dan waktu upload terakhir di bagian bawah.
 
 **Credentials:** dari IAM role (IMDSv2), atau env `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 `AWS_SESSION_TOKEN` bila di luar EC2. **Jangan** simpan keys di config.
@@ -173,30 +189,40 @@ Di Emlid Flow, buka **Base mode**:
 
 Perkiraan pemakaian: ±1–3 GB per bulan per base.
 
-Setelah base tersambung, buka halaman status dan cek **Reported position**. Selisihnya
-dengan posisi terdaftar harus mendekati 0. Kalau tidak, koordinat di Emlid dan di config
+Setelah base tersambung, buka halaman status dan cek **Distance from registered position**. Selisihnya harus mendekati 0. Kalau tidak, koordinat di Emlid dan di config
 berbeda, atau tinggi antena salah.
 
-## Akun rover dari Django
+## Memakai caster ini di Terestria
 
-Caster tidak menyimpan password LDAP. Kontrak yang harus disediakan gis-backend:
+Di setelan Phone RTK, ganti isian caster:
 
-**Untuk Terestria** — `GET /mobile/ntrip/credential/` (Token auth yang sudah ada):
+| Isian | InaCORS | Caster ini |
+|---|---|---|
+| Host | `nrtk.big.go.id` | `rtk.domain-anda` |
+| Port | `2001` | `2001` (tetap) |
+| User / password | akun InaCORS | **akun Terestria** |
+| Mountpoint | otomatis (`Nearest-rtcm3`) | otomatis (`Nearest-rtcm3`, tetap) |
 
-```json
-{"host": "rtk.domain-anda", "port": 2101, "username": "andi", "password": "<acak per user>"}
-```
+Alurnya sama dengan InaCORS: aplikasi membaca daftar mountpoint, memilih `Nearest-rtcm3`,
+mengirim posisi HP, lalu caster mengirim koreksi dari base online terdekat. Bila base itu mati,
+caster menunggu `nearest_hold_secs` (30 s) lalu pindah ke base terdekat berikutnya tanpa memutus
+aplikasi. Mountpoint tiap base (`KBN01`, …) tetap bisa dipilih manual.
 
-**Untuk caster** — `GET /mobile/ntrip/caster-sync/`, header `X-Caster-Key: <kunci>`:
+## Login rover lewat Django
 
-```json
-{"users": [{"username": "andi", "password_sha256": "<sha256 hex dari password acak>"}]}
-```
+Tidak ada akun NTRIP terpisah. Caster mengirim user dan password ke endpoint login Terestria
+yang sudah ada (`django.login_url`, `POST /mobile/loginldap/`). gis-backend tidak perlu diubah.
 
-- Hanya user aktif yang ikut dalam daftar. User yang dinonaktifkan kehilangan akses ≤ 60 s.
-- Caster menyimpan daftar terakhir di `/var/lib/ntrip-caster/users-cache.json`, jadi rover
-  tetap bisa tersambung saat Django sedang down.
-- Status sinkron (jumlah user, terakhir sukses, error) tampil di bagian atas halaman status.
+- Login yang diterima diingat 1 jam, jadi password yang diganti di kantor berlaku ≤ 1 jam.
+- Saat Django/LDAP mati, user yang sudah pernah diterima tetap bisa masuk sampai 24 jam.
+  User lain mendapat `503`, bukan "password salah". Ingatan ini hilang saat caster restart.
+- Password salah yang sama tidak dikirim ulang ke Django selama 10 menit, dan paling banyak
+  4 password berbeda per user per 10 menit, supaya akun kantor tidak terkunci.
+- Password hanya disimpan di memori sebagai hash, tidak pernah ke disk atau log.
+
+> **Risiko:** protokol NTRIP di port 2001/2101 tidak terenkripsi (InaCORS juga begitu). Bedanya,
+> di sini yang lewat adalah password kantor. Orang yang bisa menyadap jaringan yang dipakai HP
+> (mis. Wi-Fi umum) bisa membacanya. Sarankan surveyor memakai data seluler.
 
 Untuk uji tanpa Django, hapus blok `[django]` dan pakai `[[rover]]` di config.
 
@@ -208,11 +234,11 @@ Untuk uji tanpa Django, hapus blok `[django]` dan pakai `[[rover]]` di config.
 - Cek log dengan `journalctl -u ntrip-caster -f`, cari prefix `[s3]`
 - Upload baru jalan setelah jam selesai + 2 menit
 
-### Django sync tidak berhasil
-- Pastikan `django.sync_url` bisa diakses dari server
-- Pastikan `NTRIP_DJANGO_KEY` env variable diisi dengan benar
-- Cek log untuk error: `journalctl -u ntrip-caster -f`
-- File `/var/lib/ntrip-caster/users-cache.json` berisi cache user terakhir (rover tetap bisa connect saat Django down)
+### Login rover gagal
+- Kanan atas halaman status: "Terestria login is failing" berarti Django tidak bisa dihubungi atau
+  menjawab error; penyebabnya tertulis di sana dan di log (prefix `[login]`)
+- `django.login_url` harus `https://` dan langsung ke endpoint (redirect tidak diikuti)
+- `401`: user/password ditolak Django. `429`: terlalu banyak percobaan, tunggu 10 menit
 
 ### Base terus disconnect
 - Cek `idle_timeout_secs` (default 60s) - base harus kirim data minimal setiap ini
@@ -233,5 +259,4 @@ Untuk uji tanpa Django, hapus blok `[django]` dan pakai `[[rover]]` di config.
 | Offline | Pernah tersambung, sekarang putus (listrik, internet, kuota) |
 | Never connected | Belum pernah tersambung sejak caster dijalankan |
 
-Sourcetable hanya berisi base yang sedang mengirim data, sehingga Terestria otomatis
-memilih base terdekat yang hidup.
+Sourcetable berisi `Nearest-rtcm3` dan base yang sedang mengirim data.
