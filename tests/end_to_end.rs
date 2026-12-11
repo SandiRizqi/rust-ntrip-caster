@@ -455,3 +455,91 @@ fn archives_closed_hours_to_s3_and_downloads_them_back() {
     down.store(true, Ordering::SeqCst);
     assert!(http_get(c.web, "/raw/KBN01/2026-01-05.rtcm3", Some("admin:admin-pw")).starts_with("HTTP/1.1 502"));
 }
+
+type Logins = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// Stand-in for `POST /mobile/loginldap/` on gis-backend: "siti"/"p@ss:word"
+/// is the only account. While `down` it answers 500, like an LDAP outage.
+fn fake_django(down: std::sync::Arc<std::sync::atomic::AtomicBool>) -> (String, Logins) {
+    let seen = Logins::default();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mobile/loginldap/", l.local_addr().unwrap());
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 4096];
+            let body = loop {
+                let n = s.read(&mut b).unwrap_or(0);
+                buf.extend_from_slice(&b[..n]);
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if n == 0 || text.split_once("\r\n\r\n").is_some_and(|(_, b)| b.ends_with('}')) {
+                    break text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+                }
+            };
+            let head = String::from_utf8_lossy(&buf).to_lowercase();
+            assert!(head.starts_with("post /mobile/loginldap/ ") && head.contains("content-type: application/json"), "{head}");
+            log.lock().unwrap().push(body.clone());
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let (status, reply) = if down.load(std::sync::atomic::Ordering::SeqCst) {
+                ("500 Internal Server Error", r#"{"message":"LDAP error: socket"}"#)
+            } else if v["username"] == "siti" && v["password"] == "p@ss:word" {
+                ("200 OK", r#"{"message":"Login successful","username":"siti","scope":[1],"token":"abc"}"#)
+            } else {
+                ("401 Unauthorized", r#"{"message":"Invalid credentials"}"#)
+            };
+            let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+        }
+    });
+    (url, seen)
+}
+
+fn rover_status(addr: SocketAddr, mount: &str, account: &str) -> String {
+    let mut s = connect(addr);
+    write!(s, "GET /{mount} HTTP/1.0\r\nUser-Agent: NTRIP RTKLIB/2.4.3\r\nAuthorization: Basic {}\r\n\r\n", b64(account)).unwrap();
+    let got = read_until(&mut s, |b| contains(b, b"\r\n"));
+    String::from_utf8_lossy(&got).lines().next().unwrap_or("").to_string()
+}
+
+#[test]
+fn rovers_log_in_with_their_terestria_account() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let down = std::sync::Arc::new(AtomicBool::new(false));
+    let (url, seen) = fake_django(down.clone());
+    let dir = std::env::temp_dir().join(format!("ntrip-e2e-django-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let c = start_with(&dir, |cfg| cfg.django = Some(ntrip_caster::config::Django { login_url: url }));
+    let mut base = connect(c.ntrip);
+    base.write_all(b"SOURCE base1 /KBN01\r\n\r\n").unwrap();
+    read_until(&mut base, |b| contains(b, b"\r\n\r\n"));
+
+    // Same normalisation as the Terestria login: the name is not case sensitive.
+    assert_eq!(rover_status(c.ntrip, "KBN01", "Siti:p@ss:word"), "ICY 200 OK");
+    assert_eq!(rover_status(c.ntrip, "KBN01", "siti:p@ss:word"), "ICY 200 OK");
+    assert_eq!(seen.lock().unwrap().len(), 1, "a known account is not asked again");
+
+    // RTKLIB reconnects with the same wrong password over and over; the office
+    // account must not be locked by that.
+    for _ in 0..15 {
+        assert_eq!(rover_status(c.ntrip, "KBN01", "budi:salah"), "HTTP/1.0 401 Unauthorized");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    // ...and others behind the same address still get in.
+    assert_eq!(rover_status(c.ntrip, "KBN01", "siti:p@ss:word"), "ICY 200 OK");
+
+    // Login service down: known accounts keep working, unknown ones are told
+    // the service is the problem, not their password.
+    down.store(true, Ordering::SeqCst);
+    assert_eq!(rover_status(c.ntrip, "KBN01", "siti:p@ss:word"), "ICY 200 OK");
+    assert!(rover_status(c.ntrip, "KBN01", "ani:rahasia").starts_with("HTTP/1.0 503"));
+    let st = status(&c);
+    assert_eq!(st["login"]["django"], true);
+    assert!(st["login"]["last_error"]["error"].as_str().unwrap().contains("500"), "{}", st["login"]);
+
+    // Terestria accounts never open the status page; nothing is written to disk.
+    assert!(http_get(c.web, "/", Some("siti:p@ss:word")).starts_with("HTTP/1.1 401"));
+    assert!(!dir.join("users-cache.json").exists());
+    assert!(!st.to_string().contains("p@ss"));
+}

@@ -4,12 +4,12 @@ pub mod caster;
 pub mod config;
 pub mod db;
 pub mod geo;
+pub mod login;
 pub mod ntrip;
 pub mod recorder;
 pub mod rtcm;
 pub mod s3;
 pub mod state;
-pub mod sync;
 pub mod timeutil;
 pub mod web;
 
@@ -109,10 +109,8 @@ pub async fn start(config: config::Config) -> std::io::Result<Running> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(db.clone().writer(rx));
     let hub = state::Hub::new(config, loaded, Some(tx));
-    sync::load_cache(&hub);
     tokio::spawn(caster::serve(hub.clone(), ntrip));
     tokio::spawn(web::serve(hub.clone(), db.clone(), web));
-    tokio::spawn(sync::run(hub.clone()));
     tokio::spawn(s3::run(hub.clone(), db.clone()));
 
     let ticker = hub.clone();

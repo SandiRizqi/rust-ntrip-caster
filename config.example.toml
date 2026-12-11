@@ -6,7 +6,7 @@
 [server]
 ntrip_listen = "0.0.0.0:2101"        # bases and Terestria connect here
 web_listen = "127.0.0.1:8080"         # status page; opened to the internet through Caddy (HTTPS)
-data_dir = "/var/lib/ntrip-caster"    # caster.db (SQLite), raw/ (RTCM files), users-cache.json
+data_dir = "/var/lib/ntrip-caster"    # caster.db (SQLite), raw/ (RTCM files)
 caster_name = "Company RTK"
 stale_after_secs = 10                 # connected but silent this long -> "No data"
 idle_timeout_secs = 60                # silent this long -> base connection closed
@@ -32,11 +32,11 @@ history_retention_days = 365          # events, per-minute status, rover session
 username = "admin"
 password = "REPLACE_WITH_HASH"
 
-# Rover users come from Django (gis-backend). Remove this block to use only [[rover]] users.
+# Rovers log in with their Terestria user name and password, checked against the
+# same login endpoint the app uses. Must be https. Nothing to create per user.
+# Remove this block to use only [[rover]] users.
 [django]
-sync_url = "https://YOUR-BACKEND/mobile/ntrip/caster-sync/"
-interval_secs = 60
-key_env = "NTRIP_DJANGO_KEY"          # the key itself lives in /etc/ntrip-caster/env, not here
+login_url = "https://YOUR-BACKEND/mobile/loginldap/"
 
 # One block per base. lat/lon in degrees, height = ellipsoidal height (m) of the
 # antenna reference point, the same values entered as the base position in Emlid.

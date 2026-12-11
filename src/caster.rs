@@ -1,5 +1,6 @@
 //! NTRIP server on port 2101: accepts bases (SOURCE / POST) and rovers (GET).
 
+use crate::login::{self, Login};
 use crate::ntrip::{self, Request};
 use crate::rtcm::Scanner;
 use crate::state::{Chunk, Hub};
@@ -79,7 +80,7 @@ async fn handle(hub: Arc<Hub>, mut stream: TcpStream, peer: SocketAddr) {
             if !ok {
                 hub.auth_failed(ip);
                 eprintln!("[ntrip] base login refused for {mountpoint:?} from {ip}");
-                let _ = stream.write_all(&ntrip::unauthorized(&server, &mountpoint, true)).await;
+                let _ = stream.write_all(&ntrip::refused(&server, &mountpoint, true, Login::Refused.refusal())).await;
                 return;
             }
             hub.auth_ok(ip);
@@ -96,15 +97,13 @@ async fn handle(hub: Arc<Hub>, mut stream: TcpStream, peer: SocketAddr) {
                 let _ = stream.write_all(&ntrip::sourcetable_response(&server, &hub.sourcetable_lines(), v2)).await;
                 return;
             };
-            let user = match auth {
-                Some((u, p)) if !hub.auth_blocked(ip) && hub.check_rover(&u, &p) => u,
-                _ => {
-                    hub.auth_failed(ip);
-                    let _ = stream.write_all(&ntrip::unauthorized(&server, &mountpoint, v2)).await;
+            let user = match login::check(&hub, ip, auth).await {
+                Login::Allowed(u) => u,
+                refused => {
+                    let _ = stream.write_all(&ntrip::refused(&server, &mountpoint, v2, refused.refusal())).await;
                     return;
                 }
             };
-            hub.auth_ok(ip);
             let reply = if v2 {
                 format!("HTTP/1.1 200 OK\r\nNtrip-Version: Ntrip/2.0\r\nServer: {server}\r\nContent-Type: gnss/data\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
             } else {

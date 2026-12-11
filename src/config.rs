@@ -55,12 +55,9 @@ pub struct Admin {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Django {
-    pub sync_url: String,
-    #[serde(default = "default_sync_interval")]
-    pub interval_secs: u64,
-    /// Environment variable holding the caster key sent as `X-Caster-Key`.
-    #[serde(default = "default_key_env")]
-    pub key_env: String,
+    /// The login endpoint Terestria itself uses, e.g.
+    /// `https://backend.example.com/mobile/loginldap/`.
+    pub login_url: String,
 }
 
 /// What is kept on disk (in `data_dir`): `caster.db` (SQLite: events,
@@ -176,12 +173,6 @@ fn default_idle() -> u64 {
 fn default_position_warn() -> f64 {
     0.5
 }
-fn default_sync_interval() -> u64 {
-    60
-}
-fn default_key_env() -> String {
-    "NTRIP_DJANGO_KEY".into()
-}
 fn default_country() -> String {
     "IDN".into()
 }
@@ -227,10 +218,10 @@ impl Config {
                 return Err("[s3] needs storage.record_raw = true".into());
             }
         }
-        // Validate URLs for SSRF protection
         if let Some(django) = &self.django {
-            geo::is_safe_url(&django.sync_url).map_err(|e| format!("[django.sync_url] {e}"))?;
+            check_login_url(&django.login_url).map_err(|e| format!("[django.login_url] {e}"))?;
         }
+        // Validate URLs for SSRF protection
         if let Some(s3) = &self.s3 {
             if let Some(endpoint) = &s3.endpoint {
                 geo::is_safe_url(endpoint).map_err(|e| format!("[s3.endpoint] {e}"))?;
@@ -244,6 +235,22 @@ impl Config {
 
     pub fn base(&self, mountpoint: &str) -> Option<&Base> {
         self.bases.iter().find(|b| b.mountpoint == mountpoint)
+    }
+}
+
+/// Passwords are sent here: HTTPS only, except to this machine itself.
+fn check_login_url(url: &str) -> Result<(), String> {
+    let u = url::Url::parse(url).map_err(|e| e.to_string())?;
+    let loopback = match u.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d == "localhost",
+        None => return Err("no host".into()),
+    };
+    match u.scheme() {
+        "https" => Ok(()),
+        "http" if loopback => Ok(()),
+        _ => Err("must start with https:// (passwords are sent to it)".into()),
     }
 }
 
@@ -293,7 +300,7 @@ pub fn verify_password(stored: &str, password: &str) -> bool {
 }
 
 /// A salt only has to be unique, not secret.
-fn random_salt() -> String {
+pub fn random_salt() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     let mut out = String::new();
@@ -374,9 +381,19 @@ bucket = \"b\"
 endpoint = \"http://169.254.169.254:8080\"
 [[base]]\nmountpoint = \"K\"\nlat = 0\nlon = 0\npassword = \"{h}\"\n"
         ))).is_err());
-        // SSRF protection: block private Django URLs
-        assert!(Config::parse(&sample(&format!("[[base]]\nmountpoint = \"K\"\nlat = 0\nlon = 0\npassword = \"{h}\"\n[django]\nsync_url = \"http://127.0.0.1:8000/sync\"\n"
-        ))).is_err());
+    }
+
+    #[test]
+    fn django_login_url_must_be_encrypted() {
+        let with = |u: &str| Config::parse(&sample(&format!("[django]\nlogin_url = \"{u}\"\n")));
+        assert!(with("https://backend.example.com/mobile/loginldap/").is_ok());
+        assert!(with("http://127.0.0.1:8000/mobile/loginldap/").is_ok());
+        assert!(with("http://localhost:8000/mobile/loginldap/").is_ok());
+        assert!(with("http://backend.example.com/mobile/loginldap/").unwrap_err().contains("https"));
+        assert!(with("http://10.0.0.5/mobile/loginldap/").is_err());
+        assert!(with("not a url").is_err());
+        // A config from before this version says what to change.
+        assert!(Config::parse(&sample("[django]\nsync_url = \"https://x/\"\n")).unwrap_err().contains("login_url"));
     }
 
     #[test]

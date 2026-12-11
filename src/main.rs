@@ -18,7 +18,7 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         Some("run") => run(&args),
         Some("check-config") => config_arg(&args).and_then(|p| Config::load(&p)).map(|c| {
-            println!("config OK: {} base(s), {} static rover(s), Django sync {}", c.bases.len(), c.rovers.len(),
+            println!("config OK: {} base(s), {} local rover(s), Django login {}", c.bases.len(), c.rovers.len(),
                 if c.django.is_some() { "on" } else { "off" });
         }),
         Some("hash-password") => {

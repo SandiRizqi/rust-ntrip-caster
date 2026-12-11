@@ -25,12 +25,7 @@ install -d -m 0750 -g ntrip /etc/ntrip-caster
 
 if [ ! -f /etc/ntrip-caster/config.toml ]; then
   install -m 0640 -g ntrip config.example.toml /etc/ntrip-caster/config.toml
-  echo "!! edit /etc/ntrip-caster/config.toml (passwords, bases, Django URL) before starting"
-fi
-if [ ! -f /etc/ntrip-caster/env ]; then
-  printf 'NTRIP_DJANGO_KEY=\n' > /etc/ntrip-caster/env
-  chmod 0640 /etc/ntrip-caster/env; chgrp ntrip /etc/ntrip-caster/env
-  echo "!! put the Django caster key in /etc/ntrip-caster/env"
+  echo "!! edit /etc/ntrip-caster/config.toml (passwords, bases, Django login URL) before starting"
 fi
 
 install -m 0644 deploy/ntrip-caster.service /etc/systemd/system/ntrip-caster.service

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 
@@ -94,20 +94,11 @@ pub struct Loaded {
     pub states: Vec<db::BaseState>,
 }
 
-#[derive(Default, Clone)]
-pub struct SyncStatus {
-    pub last_ok: Option<f64>,
-    pub last_error: Option<(f64, String)>,
-    pub users: usize,
-}
-
 pub struct Hub {
     pub config: Config,
     bases: Mutex<HashMap<String, BaseRuntime>>,
     rovers: Mutex<HashMap<u64, RoverSession>>,
-    /// Users from Django: name → sha256(password).
-    users: RwLock<HashMap<String, [u8; 32]>>,
-    pub sync: Mutex<SyncStatus>,
+    pub logins: crate::login::Logins,
     events: Mutex<VecDeque<Event>>,
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     next_id: AtomicU64,
@@ -147,8 +138,7 @@ impl Hub {
             config,
             bases: Mutex::new(bases),
             rovers: Mutex::new(HashMap::new()),
-            users: RwLock::new(HashMap::new()),
-            sync: Mutex::new(SyncStatus::default()),
+            logins: Default::default(),
             events: Mutex::new(events),
             failures: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -226,21 +216,10 @@ impl Hub {
         config::verify_password(&b.password, password)
     }
 
-    pub fn check_rover(&self, username: &str, password: &str) -> bool {
-        if let Some(r) = self.config.rovers.iter().find(|r| r.username == username) {
-            return config::verify_password(&r.password, password);
-        }
-        let users = self.users.read().unwrap();
-        match users.get(username) {
-            Some(h) => config::constant_time_eq(h, &config::sha256(password.as_bytes())),
-            None => false,
-        }
-    }
-
-    pub fn set_users(&self, users: HashMap<String, [u8; 32]>) {
-        let n = users.len();
-        *self.users.write().unwrap() = users;
-        self.sync.lock().unwrap().users = n;
+    /// `[[rover]]` accounts from the config; `None` when there is no such user.
+    pub fn check_static_rover(&self, username: &str, password: &str) -> Option<bool> {
+        let r = self.config.rovers.iter().find(|r| r.username == username)?;
+        Some(config::verify_password(&r.password, password))
     }
 
     // ---------- bases ----------
@@ -662,7 +641,7 @@ impl Hub {
             })
             .collect();
         rover_list.sort_by(|a, b| a["username"].as_str().cmp(&b["username"].as_str()));
-        let sync = self.sync.lock().unwrap().clone();
+        let login = self.logins.status.lock().unwrap().clone();
         let mut events = self.events();
         events.reverse();
         events.truncate(200);
@@ -672,11 +651,10 @@ impl Hub {
             "started": self.started,
             "bases": base_list,
             "rovers": rover_list,
-            "sync": {
-                "enabled": self.config.django.is_some(),
-                "last_ok": sync.last_ok,
-                "last_error": sync.last_error.map(|(t, e)| json!({"ts": t, "error": e})),
-                "users": sync.users,
+            "login": {
+                "django": self.config.django.is_some(),
+                "last_ok": login.last_ok,
+                "last_error": login.last_error.map(|(t, e)| json!({"ts": t, "error": e})),
                 "static_users": self.config.rovers.len(),
             },
             "events": events,
@@ -767,15 +745,11 @@ pub mod tests {
     }
 
     #[test]
-    fn rover_auth_uses_static_and_synced_users() {
+    fn local_rover_accounts_come_from_the_config() {
         let hub = Hub::new(test_config(&temp_dir("rover")), Loaded::default(), None);
-        assert!(hub.check_rover("tester", "rover-pw"));
-        assert!(!hub.check_rover("andi", "tok"));
-        hub.set_users(HashMap::from([("andi".to_string(), config::sha256(b"tok"))]));
-        assert!(hub.check_rover("andi", "tok"));
-        assert!(!hub.check_rover("andi", "tok2"));
-        hub.set_users(HashMap::new());
-        assert!(!hub.check_rover("andi", "tok"));
+        assert_eq!(hub.check_static_rover("tester", "rover-pw"), Some(true));
+        assert_eq!(hub.check_static_rover("tester", "no"), Some(false));
+        assert_eq!(hub.check_static_rover("andi", "tok"), None);
     }
 
     #[test]

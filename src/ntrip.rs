@@ -212,11 +212,17 @@ pub fn sourcetable_response(server: &str, lines: &[String], v2: bool) -> Vec<u8>
     (head + &body).into_bytes()
 }
 
-pub fn unauthorized(server: &str, mountpoint: &str, v2: bool) -> Vec<u8> {
-    let status = if v2 { "HTTP/1.1" } else { "HTTP/1.0" };
+/// A login that was not allowed; `(status, text)` from [crate::login::Login::refusal].
+pub fn refused(server: &str, mountpoint: &str, v2: bool, (status, text): (&str, &str)) -> Vec<u8> {
+    let http = if v2 { "HTTP/1.1" } else { "HTTP/1.0" };
+    let challenge = if status.starts_with("401") {
+        format!("WWW-Authenticate: Basic realm=\"/{}\"\r\n", field(mountpoint))
+    } else {
+        String::new()
+    };
     format!(
-        "{status} 401 Unauthorized\r\nServer: {server}\r\nWWW-Authenticate: Basic realm=\"/{}\"\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nUnauthorized\n",
-        field(mountpoint)
+        "{http} {status}\r\nServer: {server}\r\n{challenge}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        text.len()
     )
     .into_bytes()
 }

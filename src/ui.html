@@ -59,7 +59,7 @@
 <header>
   <h1 id="title">RTK Base Status</h1>
   <span class="pill" id="summary">Loading…</span>
-  <span class="pill" id="sync"></span>
+  <span class="pill" id="login"></span>
   <span class="muted" id="updated"></span>
 </header>
 <div id="err" class="alert"></div>
@@ -318,13 +318,11 @@ function render(d) {
   $("summary").innerHTML = ["online", "warning", "stalled", "offline", "never"]
     .filter((s) => counts[s]).map((s) => `<span class="dot s-${s}"></span>${counts[s]} ${LABEL[s].toLowerCase()}`).join(" &nbsp; ")
     || "No bases configured";
-  if (d.sync.enabled) {
-    const fail = d.sync.last_error && (!d.sync.last_ok || d.sync.last_error.ts > d.sync.last_ok);
-    $("sync").innerHTML = `<span class="dot ${fail ? "s-offline" : "s-online"}"></span>Users from Django: ${d.sync.users}` +
-      (fail ? ` — sync failing: ${esc(d.sync.last_error.error)}` : d.sync.last_ok ? ` — synced ${ago(d.now - d.sync.last_ok)} ago` : "");
-  } else {
-    $("sync").textContent = `Django sync off — ${d.sync.static_users} local user(s)`;
-  }
+  const l = d.login;
+  const down = l.last_error && (!l.last_ok || l.last_error.ts > l.last_ok);
+  $("login").innerHTML = !l.django ? `Django login off — ${l.static_users} local user(s)`
+    : `<span class="dot ${down ? "s-offline" : "s-online"}"></span>` +
+      (down ? `Terestria login failing: ${esc(l.last_error.error)}` : "Login with Terestria accounts");
   $("updated").textContent = "Updated " + new Date(d.now * 1000).toLocaleTimeString();
 
   const order = { offline: 0, stalled: 1, warning: 2, never: 3, online: 4 };
