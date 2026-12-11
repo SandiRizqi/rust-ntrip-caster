@@ -637,3 +637,84 @@ fn nearest_mountpoint_follows_the_rover_and_survives_a_lost_base() {
     assert_eq!(status(&c)["rovers"][0]["mountpoint"], "KBN02");
     drop(far);
 }
+
+/// Joins a chunked HTTP body; `None` when the final chunk is missing.
+fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let eol = b.windows(2).position(|w| w == b"\r\n")?;
+        let n = usize::from_str_radix(std::str::from_utf8(&b[..eol]).ok()?, 16).ok()?;
+        if n == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(b.get(eol + 2..eol + 2 + n)?);
+        b = &b[eol + 2 + n + 2..];
+    }
+}
+
+fn get_as(addr: SocketAddr, path: &str, account: &str) -> (String, Vec<u8>) {
+    let mut s = connect(addr);
+    write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {}\r\n\r\n", b64(account)).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    (String::from_utf8_lossy(&out[..end]).into_owned(), out[end..].to_vec())
+}
+
+#[test]
+fn base_data_by_time_range_for_rovers_and_admin() {
+    use ntrip_caster::db::{DbOp, Minute, RawFile};
+    let dir = std::env::temp_dir().join(format!("ntrip-e2e-range-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let c = start_in(&dir);
+    // 04:40–05:20 UTC, one observation per second, over two hourly files.
+    let turn = ntrip_caster::timeutil::parse_iso_utc("2026-01-05T05:00:00Z").unwrap();
+    let gps_ms = |t: i64| ((t + 18 - 315_964_800).rem_euclid(604_800) * 1000) as u64;
+    let mut files = [rtcm::testing::msg_1005(9, [1.0e6, 2.0e6, 3.0e6]), Vec::new()];
+    for t in turn - 1200..turn + 1200 {
+        files[(t >= turn) as usize].extend(rtcm::testing::msm_at(1077, 8, gps_ms(t)));
+    }
+    let mut ops = Vec::new();
+    for (i, data) in files.iter().enumerate() {
+        let hour = turn / 3600 - 1 + i as i64;
+        let rel = ntrip_caster::recorder::relative_path("KBN01", hour);
+        std::fs::create_dir_all(dir.join(&rel).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(&rel), data).unwrap();
+        ops.push(DbOp::RawFile(RawFile::recording("KBN01", hour, rel, data.len() as u64)));
+    }
+    ops.push(DbOp::Minutes(
+        (turn / 60 - 20..turn / 60 + 20)
+            .map(|minute| Minute { mountpoint: "KBN01".into(), minute, state: 1, bytes: 1, satellites: Some(8), h_offset: None })
+            .collect(),
+    ));
+    c._rt.block_on(c.running.db.apply(ops)).unwrap();
+
+    let range = "from=2026-01-05T04:50:00Z&to=2026-01-05T05:05:00Z";
+    let (head, body) = get_as(c.web, &format!("/rover/raw/KBN01.rtcm3?{range}"), "andi:rover-pw");
+    assert!(head.starts_with("HTTP/1.1 200") && head.contains("KBN01_20260105T045000Z_20260105T050500Z.rtcm3"), "{head}");
+    let body = dechunk(&body).expect("complete body");
+    let frames = rtcm::Scanner::default().push(&body);
+    assert_eq!(frames[0].msg_type, 1005);
+    assert_eq!(frames.len(), 1 + 900, "15 minutes, not 2 hours");
+    // The admin gets the same from the status page.
+    let (head, admin) = get_as(c.web, &format!("/raw/KBN01.rtcm3?{range}"), "admin:admin-pw");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(dechunk(&admin).unwrap(), body);
+
+    let (head, list) = get_as(c.web, "/rover/bases?from=2026-01-05T04:50:00Z&to=2026-01-05T06:00:00Z", "andi:rover-pw");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let v: serde_json::Value = serde_json::from_slice(&list).unwrap();
+    assert_eq!(v["bases"][0]["mountpoint"], "KBN01");
+    assert_eq!(v["bases"][0]["available"], serde_json::json!([{"from": turn - 600, "to": turn + 1200}]));
+    assert_eq!(v["bases"][1]["available"], serde_json::json!([]));
+
+    let code = |path: &str, account: &str| get_as(c.web, path, account).0[9..12].to_string();
+    assert_eq!(code("/rover/raw/KBN01.rtcm3?from=2026-01-06T00:00:00Z&to=2026-01-06T01:00:00Z", "andi:rover-pw"), "404");
+    assert_eq!(code("/rover/raw/KBN01.rtcm3?from=2026-01-05T00:00:00Z&to=2026-01-06T00:00:01Z", "andi:rover-pw"), "400");
+    assert_eq!(code(&format!("/rover/raw/NOPE.rtcm3?{range}"), "andi:rover-pw"), "404");
+    assert_eq!(code(&format!("/rover/raw/..%2Fcaster.db?{range}"), "andi:rover-pw"), "404");
+    // Each login opens only its own side.
+    assert_eq!(code(&format!("/rover/raw/KBN01.rtcm3?{range}"), "andi:wrong"), "401");
+    assert_eq!(code(&format!("/raw/KBN01.rtcm3?{range}"), "andi:rover-pw"), "401");
+    assert_eq!(code("/api/status", "andi:rover-pw"), "401");
+}

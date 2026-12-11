@@ -2,6 +2,7 @@
 
 pub mod caster;
 pub mod config;
+pub mod cut;
 pub mod db;
 pub mod geo;
 pub mod login;

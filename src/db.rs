@@ -259,6 +259,17 @@ impl Db {
         Ok(out)
     }
 
+    /// States of one base for the minutes `from <= minute < to`, oldest first.
+    pub async fn minutes_between(&self, mountpoint: &str, from: i64, to: i64) -> Result<Vec<(i64, u8)>, sqlx::Error> {
+        let rows = sqlx::query("SELECT minute, state FROM base_minutes WHERE mountpoint = ? AND minute >= ? AND minute < ? ORDER BY minute")
+            .bind(mountpoint)
+            .bind(from)
+            .bind(to)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(|r| (r.get(0), r.get::<i64, _>(1) as u8)).collect())
+    }
+
     /// Minutes online / minutes recorded since `from_minute`, per mountpoint.
     /// Minutes when the caster itself was down are not recorded and not counted.
     pub async fn uptime_since(&self, from_minute: i64) -> Result<HashMap<String, (i64, i64)>, sqlx::Error> {
@@ -314,6 +325,11 @@ impl Db {
             Some(d) => (d / 3600, d / 3600 + 24),
             None => (i64::MIN, i64::MAX),
         };
+        self.raw_files_between(mountpoint, from, to).await
+    }
+
+    /// Raw files of the hours `from <= hour < to`, newest first.
+    pub async fn raw_files_between(&self, mountpoint: &str, from: i64, to: i64) -> Result<Vec<RawFile>, sqlx::Error> {
         let rows = sqlx::query(&format!(
             "SELECT {RAW_COLUMNS} FROM raw_files WHERE mountpoint = ? AND hour >= ? AND hour < ? ORDER BY hour DESC"
         ))
