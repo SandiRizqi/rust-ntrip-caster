@@ -135,7 +135,12 @@ fn raw_listing(files: &[RawFile]) -> serde_json::Value {
         .map(|(day, fs)| {
             let mut hours: Vec<_> = fs.iter().map(|f| json!({"hour": f.hour.rem_euclid(24), "bytes": f.bytes})).collect();
             hours.sort_by_key(|h| h["hour"].as_i64());
-            json!({"day": day, "bytes": fs.iter().map(|f| f.bytes).sum::<u64>(), "hours": hours})
+            json!({
+                "day": day,
+                "bytes": fs.iter().map(|f| f.bytes).sum::<u64>(),
+                "hours": hours,
+                "in_s3": fs.iter().filter(|f| f.uploaded_at.is_some()).count(),
+            })
         })
         .collect();
     json!({"days": list})
@@ -157,6 +162,21 @@ fn parse_raw_path(rest: &str) -> Option<(&str, i64, Option<i64>)> {
     }
 }
 
+enum Part {
+    Local(std::path::PathBuf),
+    S3(String),
+}
+
+async fn fetch_s3(hub: &Hub, key: &str, len: u64) -> Result<Vec<u8>, String> {
+    let client = hub.s3.clone().ok_or("S3 is not configured")?;
+    let k = key.to_string();
+    let data = tokio::task::spawn_blocking(move || client.get(&k)).await.map_err(|e| e.to_string())??;
+    if data.len() as u64 != len {
+        return Err(format!("S3 object {key} has {} bytes, expected {len}", data.len()));
+    }
+    Ok(data)
+}
+
 /// Streams recorded RTCM. Paths come from the database, never from the URL.
 async fn download(hub: &Hub, db: &Db, stream: &mut TcpStream, rest: &str) {
     let not_found = reply("404 Not Found", "text/plain", b"No data\n".to_vec());
@@ -176,16 +196,35 @@ async fn download(hub: &Hub, db: &Db, stream: &mut TcpStream, rest: &str) {
         files.retain(|f| f.hour.rem_euclid(24) == h);
     }
     // Sizes now: the current hour keeps growing, send what exists at this moment.
+    // Hours no longer on this server come from S3.
     let data_dir = &hub.config.server.data_dir;
     let mut parts = Vec::new();
     for f in &files {
-        if let Ok(meta) = tokio::fs::metadata(data_dir.join(&f.path)).await {
-            parts.push((data_dir.join(&f.path), meta.len()));
+        let abs = data_dir.join(&f.path);
+        if let Ok(meta) = tokio::fs::metadata(&abs).await {
+            parts.push((Part::Local(abs), meta.len()));
+        } else if let (Some(s3), Some(_)) = (&hub.s3, f.uploaded_at) {
+            parts.push((Part::S3(s3.key_for(&f.path)), f.bytes));
         }
     }
     if parts.is_empty() {
         let _ = stream.write_all(&not_found).await;
         return;
+    }
+    // Fetch the first archived hour before answering, so that an S3 problem is
+    // a clear error instead of a truncated file.
+    let mut first = None;
+    if let Some((Part::S3(key), len)) = parts.first() {
+        match fetch_s3(hub, key, *len).await {
+            Ok(data) => first = Some(data),
+            Err(e) => {
+                eprintln!("[web] {e}");
+                let _ = stream
+                    .write_all(&reply("502 Bad Gateway", "text/plain", b"The archive (S3) is not reachable, try again later\n".to_vec()))
+                    .await;
+                return;
+            }
+        }
     }
     let total: u64 = parts.iter().map(|(_, n)| n).sum();
     let compact = day_string(day).replace('-', "");
@@ -200,7 +239,28 @@ async fn download(hub: &Hub, db: &Db, stream: &mut TcpStream, rest: &str) {
         return;
     }
     let mut buf = vec![0u8; 64 * 1024];
-    for (path, len) in parts {
+    for (part, len) in parts {
+        let path = match part {
+            Part::Local(p) => p,
+            Part::S3(key) => {
+                let data = match first.take() {
+                    Some(d) => d,
+                    None => match fetch_s3(hub, &key, len).await {
+                        Ok(d) => d,
+                        Err(e) => {
+                            eprintln!("[web] {e}");
+                            return; // short body: the client reports a failed download
+                        }
+                    },
+                };
+                for chunk in data.chunks(64 * 1024) {
+                    if !matches!(tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(chunk)).await, Ok(Ok(()))) {
+                        return;
+                    }
+                }
+                continue;
+            }
+        };
         let Ok(file) = tokio::fs::File::open(&path).await else { return };
         let mut file = file.take(len);
         let mut sent = 0u64;

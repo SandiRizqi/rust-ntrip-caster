@@ -33,7 +33,7 @@ menguji caster dan halaman status, bukan untuk RTK.
 | Region | Asia Pacific (Jakarta) `ap-southeast-3` |
 | Tipe | `t4g.micro` (ARM) atau `t3.micro` — cukup untuk 20 base + puluhan rover |
 | OS | Ubuntu Server 24.04 LTS |
-| Disk | gp3, ±(jumlah base × 3 GB × hari retensi / 30) + 10 GB. 20 base, 30 hari → **80 GB** |
+| Disk | gp3, ±(jumlah base × 3 GB × hari retensi / 30) + 10 GB. 20 base, 30 hari → **80 GB**; dengan arsip S3 (7 hari di disk) → **30 GB** |
 | IP | Pasang **Elastic IP**, supaya alamat tidak berubah saat instance restart |
 
 **Security group (inbound):**
@@ -114,40 +114,46 @@ convbin -r rtcm3 -tr 2026/12/09 00:00:00 KBN01_20261209.rtcm3 -o KBN01.obs -n KB
 carrier); MSM4 1 Hz sudah cukup untuk PPK. Koordinat base untuk PPK = koordinat di config.
 
 Retensi diatur di `[storage]`: file mentah default 30 hari, riwayat default 365 hari.
-Untuk arsip lebih lama, salin folder `raw/` ke S3 (mis. `aws s3 sync` harian dengan lifecycle ke Glacier).
+Untuk arsip lebih lama, pakai S3 (bagian berikut).
+
+## Arsip ke S3
+
+Setelah satu jam selesai, filenya diunggah ke S3 sekali. Salinan di server dihapus setelah
+7 hari, **hanya bila sudah ada di S3**. Bila S3 tidak terjangkau, rekaman tetap di disk dan dicoba
+lagi tiap menit (halaman status menampilkan peringatan). Data lama tetap bisa diunduh dari halaman status.
+
+Jangan me-mount S3 (s3fs / Mountpoint) sebagai `data_dir`: perekam terus menambah file dan SQLite
+butuh locking, keduanya tidak cocok dengan S3.
+
+1. **Buat bucket** (privat, region sama dengan EC2; nama tanpa titik):
+
+   ```
+   aws s3api create-bucket --bucket NAMA-BUCKET --region ap-southeast-3 --create-bucket-configuration LocationConstraint=ap-southeast-3
+   ```
+
+2. **Lifecycle**: 90 hari Standard → Glacier Instant Retrieval → dihapus setelah 5 tahun:
+
+   ```
+   aws s3api put-bucket-lifecycle-configuration --bucket NAMA-BUCKET --region ap-southeast-3 --lifecycle-configuration file://deploy/s3-lifecycle.json
+   ```
+
+   Pakai Glacier *Instant Retrieval*; kelas Glacier lain butuh restore berjam-jam sebelum bisa diunduh.
+
+3. **IAM role untuk EC2**: ganti `NAMA-BUCKET` di `deploy/s3-policy.json`, buat role dengan trusted
+   entity *EC2* dan policy itu, lalu pasang di instance (EC2 → Actions → Security → Modify IAM role).
+   Tidak ada access key yang disimpan di server.
+
+4. Aktifkan `[s3]` di `/etc/ntrip-caster/config.toml`, lalu `sudo systemctl restart ntrip-caster`.
+   Dalam beberapa menit halaman status menampilkan "Archive s3://…" dengan waktu upload terakhir.
+
+**Credentials:** dari IAM role (IMDSv2), atau env `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+`AWS_SESSION_TOKEN` bila di luar EC2. **Jangan** simpan keys di config.
+
+**Retensi:** dengan `[s3]`, yang berlaku adalah `local_retention_days` (salinan di server) dan
+`retention_days` (arsip); `storage.raw_retention_days` hanya dipakai tanpa S3.
 
 **Backup riwayat:** `sqlite3 /var/lib/ntrip-caster/caster.db ".backup /tmp/caster-backup.db"`,
 atau snapshot EBS terjadwal.
-
-## Archive raw data ke S3 (opsional)
-
-Caster bisa mengupload file RTCM mentah ke Amazon S3 atau kompatibel (MinIO, etc):
-
-```toml
-[s3]
-bucket = "rtk-raw"
-region = "ap-southeast-3"
-prefix = "raw/"         # optional, prefix for object keys
-local_retention_days = 7   # hapus local copy setelah ini (hanya setelah upload sukses)
-retention_days = 1825   # berapa lama di S3 (sesuai bucket lifecycle)
-```
-
-**Credentials:** from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`
-env vars, atau EC2 instance role (IMDSv2). **Jangan** simpan keys di config.
-
-**Upload behavior:**
-- File per jam di-upload setelah jam selesai + 2 menit (`CLOSE_MARGIN_S`)
-- Local copy dihapus hanya setelah upload sukses
-- File yang belum upload tetap ada di local disk
-
-**Monitoring:** status upload tampil di halaman status:
-- `last_ok`: waktu upload sukses terakhir
-- `last_error`: error terakhir jika ada
-- `pending`: jumlah file menunggu upload
-- `uploaded_files`: total file terupload sejak start
-
-**Retensi:** `storage.raw_retention_days` (default 30) untuk file yang belum upload,
-`s3.retention_days` (default 1825) untuk file yang sudah upload ke S3.
 
 ## Setelan Emlid sebagai base
 

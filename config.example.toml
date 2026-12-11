@@ -17,6 +17,17 @@ record_raw = true                     # record each base's RTCM per hour for pos
 raw_retention_days = 30               # delete raw files older than this (0 = keep forever); ~1-3 GB per base per month
 history_retention_days = 365          # events, per-minute status, rover sessions (0 = keep forever)
 
+# Archive in S3 (optional). Each hour is uploaded once it is complete; the copy on
+# this server is deleted after local_retention_days, only if it is in S3.
+# On EC2 use an IAM role (README "Arsip ke S3"), no access keys needed.
+# With [s3], storage.raw_retention_days is not used.
+# [s3]
+# bucket = "your-bucket-name"
+# region = "ap-southeast-3"
+# prefix = "raw/"
+# local_retention_days = 7
+# retention_days = 1825               # 5 years; same as the bucket lifecycle rule
+
 [admin]                               # login for the status page
 username = "admin"
 password = "REPLACE_WITH_HASH"

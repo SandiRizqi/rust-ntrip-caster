@@ -51,7 +51,7 @@
   th { color: var(--muted); font-weight: 600; }
   .inner { width: 100%; margin: 6px 0 0; }
   select { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
-  #err { display: none; margin: 12px 20px 0; padding: 8px 12px; border-radius: 6px; background: rgba(239,68,68,.15); color: #fecaca; }
+  .alert { display: none; margin: 12px 20px 0; padding: 8px 12px; border-radius: 6px; background: rgba(239,68,68,.15); color: #fecaca; }
   footer { padding: 24px 20px; }
 </style>
 </head>
@@ -62,7 +62,8 @@
   <span class="pill" id="sync"></span>
   <span class="muted" id="updated"></span>
 </header>
-<div id="err"></div>
+<div id="err" class="alert"></div>
+<div id="s3err" class="alert"></div>
 
 <h2>Map
   <label class="map-tools"><input type="checkbox" id="ranges" checked> 10 km working range</label>
@@ -231,11 +232,13 @@ function uptimeBar(samples) {
 
 function rawHtml(mount, data) {
   if (!data.days.length) return `<div class="muted">No recorded data yet.</div>`;
-  const rows = data.days.slice(0, 31).map((d) => {
+  const s3 = lastData && lastData.storage.s3;
+  const rows = data.days.slice(0, s3 ? 400 : 31).map((d) => {
     const url = `${BASE_URL}raw/${encodeURIComponent(mount)}/${d.day}.rtcm3`;
-    return `<tr><td><a href="${url}" download>${d.day}</a></td><td>${d.hours.length} h</td><td>${bytes(d.bytes)}</td></tr>`;
+    return `<tr><td><a href="${url}" download>${d.day}</a></td><td>${d.hours.length} h</td><td>${bytes(d.bytes)}</td>` +
+      (s3 ? `<td>${d.in_s3 === d.hours.length ? "Yes" : d.in_s3 + " of " + d.hours.length + " h"}</td>` : "") + `</tr>`;
   }).join("");
-  return `<table class="inner"><thead><tr><th>Day (UTC)</th><th>Hours</th><th>Size</th></tr></thead><tbody>${rows}</tbody></table>
+  return `<div style="max-height:280px;overflow:auto"><table class="inner"><thead><tr><th>Day (UTC)</th><th>Hours</th><th>Size</th>${s3 ? "<th>In S3</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div>
     <div class="muted" style="margin-top:4px">RTCM 3 as sent by the base. Convert to RINEX with Emlid Studio or RTKLIB (RTKCONV / convbin).</div>`;
 }
 
@@ -353,8 +356,14 @@ function render(d) {
   const s = d.storage;
   $("storage").textContent = s.database
     ? `History kept ${s.history_retention_days ? s.history_retention_days + " days" : "forever"}. ` +
-      (s.record_raw ? `Raw RTCM recorded: ${bytes(s.raw_bytes)}, kept ${s.raw_retention_days ? s.raw_retention_days + " days" : "forever"}.` : "Raw recording is off.")
+      (!s.record_raw ? "Raw recording is off."
+        : s.s3 ? `Raw RTCM on this server: ${bytes(s.raw_bytes)} (kept ${s.s3.local_retention_days || "∞"} days). ` +
+          `Archive s3://${s.s3.bucket}: ${bytes(s.s3.bytes)}, last upload ${time(s.s3.last_ok)}, ${s.s3.pending} file(s) waiting.`
+        : `Raw RTCM recorded: ${bytes(s.raw_bytes)}, kept ${s.raw_retention_days ? s.raw_retention_days + " days" : "forever"}.`)
     : "";
+  const bad = s.s3 && s.s3.last_error && (!s.s3.last_ok || s.s3.last_error.ts > s.s3.last_ok);
+  $("s3err").textContent = bad ? `Upload to S3 is failing: ${s.s3.last_error.error}. Recordings stay on this server and are retried every minute.` : "";
+  $("s3err").style.display = bad ? "block" : "none";
 }
 
 async function refreshSessions() {

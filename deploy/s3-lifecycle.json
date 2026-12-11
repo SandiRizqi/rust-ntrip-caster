@@ -1,0 +1,12 @@
+{
+  "Rules": [
+    {
+      "ID": "raw-rtcm-archive",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "raw/" },
+      "Transitions": [{ "Days": 90, "StorageClass": "GLACIER_IR" }],
+      "Expiration": { "Days": 1825 },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+    }
+  ]
+}

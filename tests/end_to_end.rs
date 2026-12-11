@@ -11,6 +11,7 @@ struct Caster {
     _rt: tokio::runtime::Runtime,
     ntrip: SocketAddr,
     web: SocketAddr,
+    running: ntrip_caster::Running,
 }
 
 fn start(name: &str) -> Caster {
@@ -20,6 +21,10 @@ fn start(name: &str) -> Caster {
 }
 
 fn start_in(dir: &std::path::Path) -> Caster {
+    start_with(dir, |_| {})
+}
+
+fn start_with(dir: &std::path::Path, adjust: impl FnOnce(&mut Config)) -> Caster {
     let text = format!(
         "[server]\nntrip_listen = \"127.0.0.1:0\"\nweb_listen = \"127.0.0.1:0\"\ndata_dir = {dir:?}\ncaster_name = \"Test RTK\"\n\
          [admin]\nusername = \"admin\"\npassword = \"{}\"\n\
@@ -31,10 +36,11 @@ fn start_in(dir: &std::path::Path) -> Caster {
         hash_password("base2"),
         hash_password("rover-pw"),
     );
-    let config = Config::parse(&text).unwrap();
+    let mut config = Config::parse(&text).unwrap();
+    adjust(&mut config);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let running = rt.block_on(ntrip_caster::start(config)).unwrap();
-    Caster { ntrip: running.ntrip_addr, web: running.web_addr, _rt: rt }
+    Caster { ntrip: running.ntrip_addr, web: running.web_addr, running, _rt: rt }
 }
 
 fn connect(addr: SocketAddr) -> TcpStream {
@@ -331,4 +337,121 @@ fn records_raw_rtcm_and_keeps_history_across_restart() {
     assert_eq!(v["days"][0]["bytes"].as_u64(), Some(want as u64));
     let (_, body) = http_body(c.web, "/api/rover-sessions");
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()[0]["username"], "andi");
+}
+
+type Objects = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
+
+/// Minimal S3: stores PUT bodies, serves GETs; refuses unsigned requests and
+/// everything while `down`.
+fn fake_s3(down: std::sync::Arc<std::sync::atomic::AtomicBool>) -> (SocketAddr, Objects) {
+    let objects = Objects::default();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let store = objects.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (mut buf, mut b) = (Vec::new(), [0u8; 4096]);
+            let head_end = loop {
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                    _ => break 0,
+                }
+            };
+            if head_end == 0 {
+                continue;
+            }
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+            let path = String::from_utf8_lossy(&buf[..head_end]).split(' ').nth(1).unwrap().to_string();
+            let len: usize = head.split("content-length: ").nth(1).and_then(|t| t.split('\r').next()).map_or(0, |n| n.parse().unwrap());
+            while buf.len() < head_end + len {
+                let n = s.read(&mut b).unwrap();
+                buf.extend_from_slice(&b[..n]);
+            }
+            let signed = head.contains("authorization: aws4-hmac-sha256 credential=testkey/");
+            let (status, body) = if down.load(std::sync::atomic::Ordering::SeqCst) || !signed {
+                ("403 Forbidden", b"<Error><Code>AccessDenied</Code></Error>".to_vec())
+            } else if head.starts_with("put ") {
+                store.lock().unwrap().insert(path, buf[head_end..].to_vec());
+                ("200 OK", Vec::new())
+            } else {
+                match store.lock().unwrap().get(&path) {
+                    Some(v) => ("200 OK", v.clone()),
+                    None => ("404 Not Found", Vec::new()),
+                }
+            };
+            let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(&body);
+        }
+    });
+    (addr, objects)
+}
+
+#[test]
+fn archives_closed_hours_to_s3_and_downloads_them_back() {
+    use ntrip_caster::db::{DbOp, RawFile};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    std::env::set_var("AWS_ACCESS_KEY_ID", "TESTKEY");
+    std::env::set_var("AWS_SECRET_ACCESS_KEY", "test-secret");
+    let down = std::sync::Arc::new(AtomicBool::new(true));
+    let (s3, objects) = fake_s3(down.clone());
+    let dir = std::env::temp_dir().join(format!("ntrip-e2e-s3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Set after parsing: the config file refuses local endpoints (SSRF check).
+    let c = start_with(&dir, |cfg| {
+        cfg.s3 = Some(ntrip_caster::config::S3 {
+            bucket: "rtk".into(),
+            region: "ap-southeast-3".into(),
+            prefix: "raw/".into(),
+            endpoint: Some(format!("http://{s3}")),
+            local_retention_days: 7,
+            retention_days: 1825,
+        })
+    });
+    let (hub, db) = (c.running.hub.clone(), c.running.db.clone());
+    let client = hub.s3.clone().unwrap();
+
+    // 2026-01-05 03:00 and 04:00 UTC: long past the 7 days kept on the server.
+    let day = ntrip_caster::timeutil::parse_day("2026-01-05").unwrap() / 3600;
+    let contents: [Vec<u8>; 2] = [b"hour three ".repeat(9000), b"hour four".to_vec()];
+    let mut ops = Vec::new();
+    for (i, data) in contents.iter().enumerate() {
+        let hour = day + 3 + i as i64;
+        let rel = ntrip_caster::recorder::relative_path("KBN01", hour);
+        let abs = dir.join(&rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, data).unwrap();
+        ops.push(DbOp::RawFile(RawFile::recording("KBN01", hour, rel, data.len() as u64)));
+    }
+    c._rt.block_on(db.apply(ops)).unwrap();
+    let local = dir.join("raw/KBN01/2026-01-05");
+
+    // S3 refuses: nothing may be deleted from this server.
+    c._rt.block_on(ntrip_caster::s3::upload_pass(&hub, &db, &client));
+    assert_eq!(std::fs::read_dir(&local).unwrap().count(), 2);
+    let st = http_get(c.web, "/api/status", Some("admin:admin-pw"));
+    assert!(st.contains("AccessDenied"), "{st}");
+    assert!(st.contains("\"pending\":2"), "{st}");
+
+    // S3 is back: uploaded, then removed here.
+    down.store(false, Ordering::SeqCst);
+    c._rt.block_on(ntrip_caster::s3::upload_pass(&hub, &db, &client));
+    assert_eq!(objects.lock().unwrap().get("/rtk/raw/KBN01/2026-01-05/KBN01_20260105_0300.rtcm3"), Some(&contents[0]));
+    assert_eq!(objects.lock().unwrap().len(), 2);
+    assert!(!local.exists());
+
+    // Still listed, and the day download is the same bytes, now from S3.
+    let list = http_get(c.web, "/api/raw?mount=KBN01", Some("admin:admin-pw"));
+    assert!(list.contains("2026-01-05") && list.contains("\"in_s3\":2"), "{list}");
+    let got = http_get(c.web, "/raw/KBN01/2026-01-05.rtcm3", Some("admin:admin-pw"));
+    let body = got.split_once("\r\n\r\n").unwrap().1;
+    assert_eq!(body.as_bytes(), contents.concat());
+
+    // Archive unreachable: a clear error, not a truncated file.
+    down.store(true, Ordering::SeqCst);
+    assert!(http_get(c.web, "/raw/KBN01/2026-01-05.rtcm3", Some("admin:admin-pw")).starts_with("HTTP/1.1 502"));
 }

@@ -55,7 +55,7 @@ pub fn load_cache(hub: &Hub) {
 
 fn fetch(django: &Django, key: &str) -> Result<String, String> {
     // Validate URL for SSRF protection
-    crate::geo::is_safe_url(&django.sync_url)
+    geo::is_safe_url(&django.sync_url)
         .map_err(|e| format!("invalid sync_url: {e}"))?;
 
     let agent: ureq::Agent = ureq::Agent::config_builder()

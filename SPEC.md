@@ -77,6 +77,9 @@ Teks UI dalam bahasa Inggris. Dilayani di `127.0.0.1:8080`, dibuka ke luar lewat
   (UTC), persis seperti yang dikirim base, untuk post-processing (Emlid Studio / RTKLIB → RINEX).
   Bisa diunduh per hari atau per jam dari halaman status (login admin).
 - Retensi: file mentah `raw_retention_days` (default 30), riwayat `history_retention_days` (default 365).
+- **Arsip S3** (opsional, `[s3]`): file jam yang sudah selesai diunggah sekali (SigV4, kredensial IAM role
+  EC2). Salinan lokal dihapus setelah `local_retention_days` (7) hanya bila sudah terunggah; unduhan data
+  lama diambil dari S3. Lifecycle bucket: 90 hari Standard → Glacier IR → hapus 5 tahun.
 - Data yang belum di-flush (≤ 5 s) bisa hilang bila proses dibunuh paksa.
 
 ### Peta (v1.1)
@@ -86,7 +89,7 @@ lingkaran jangkauan 10 km, popup ringkas, tombol "Map" di tiap kartu. Butuh inte
 
 ## 3. Non-goals v1
 Koreksi jaringan (VRS/MAX), NTRIP over TLS di port 2101, notifikasi, edit base dari UI,
-scope per company, konversi RINEX di server, arsip ke S3.
+scope per company, konversi RINEX di server.
 
 ## 4. Tech
 - Rust stable (1.95), satu binary. Crate: `tokio`, `serde`, `serde_json`, `toml`,
@@ -114,6 +117,7 @@ src/ntrip.rs     parsing request NTRIP, Basic auth, chunked, GGA, sourcetable
 src/state.rs     status base & rover, event log, uptime
 src/db.rs        SQLite (riwayat)
 src/recorder.rs  rekam RTCM per jam
+src/s3.rs        arsip S3
 src/timeutil.rs  tanggal UTC
 src/caster.rs    server NTRIP (tokio)
 src/web.rs       UI + JSON status
